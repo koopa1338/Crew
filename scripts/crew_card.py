@@ -1345,6 +1345,9 @@ def render_body(c):
         ]
     if str(c.get("intake_notes") or "").strip():
         lines += ["", ADOPT_NOTES_HEAD] + ["> " + ln for ln in str(c["intake_notes"]).strip().splitlines()]
+    worker_notes = [ln.rstrip() for ln in str(c.get("worker_notes") or "").strip().splitlines() if ln.strip()]
+    if worker_notes:
+        lines += ["", "Worker notes:"] + worker_notes
     return "\n".join(lines) + "\n"
 
 
@@ -2424,7 +2427,7 @@ def closer_profiles(body=""):
     `Verify: independent`: the verifier's. The coordinator's own run counts in both (its `verify` decision and its
     audit are a second run of the proof, by nobody who wrote the card). A card with no `Verify:` line (opened
     before it existed) keeps the old rule: every crew role."""
-    coord = {profile_prefix() + "coordinator", role_profile("coordinator")}
+    coord = {profile_prefix() + "coordinator", role_profile("coordinator"), OWNER_BY}
     mode = verify_mode(body)
     if mode == "independent":
         return {profile_prefix() + "verifier", role_profile("verifier")} | coord
@@ -2471,7 +2474,7 @@ def judge_verdicts(card_id):
     independent (2026-10-03, t_d3c396cd: the worker's PASS, then the coordinator's audit FAIL, showed as
     "passed first try")."""
     judges = {profile_prefix() + r for r in ("verifier", "coordinator")} | \
-        {role_profile(r) for r in ("verifier", "coordinator")}
+        {role_profile(r) for r in ("verifier", "coordinator")} | {OWNER_BY}
     return [v for v in verdict_lines(card_id) if v.get("by") in judges]
 
 
@@ -2787,7 +2790,7 @@ def owner_wait(db, card_id):
                           if data.get("decision") == "ask_owner" else "")
         elif kind == "proof_confirm":
             out["ask"] = "" if data.get("by") == OWNER_BY else out["ask"]
-        elif kind in ("blocked", "scheduled") and reason.startswith((OWNER_STOP_MARK,) + USAGE_PARK_MARKS):
+        elif kind in ("blocked", "scheduled") and reason.startswith((OWNER_STOP_MARK, OWNER_TAKE_MARK) + USAGE_PARK_MARKS):
             continue
         elif kind == "scheduled" and not reason:
             continue
@@ -2881,6 +2884,7 @@ def triage_exit(card_id, body=None, author=None):
 # that must leave such a card alone (coordinator, heal, notify) recognises the current lifecycle reason, so there is
 # one reader. parked_by_usage distinguishes the governor's holds from an owner's stop when it is time to release them.
 OWNER_STOP_MARK = "stopped by owner (/crew-stop)"
+OWNER_TAKE_MARK = "taken by owner"
 USAGE_HOLD_MARK = "usage-hold until "
 USAGE_WARN_MARK = "usage-warn until "
 USAGE_PARK_MARKS = (USAGE_HOLD_MARK, USAGE_WARN_MARK)
@@ -2888,6 +2892,14 @@ USAGE_PARK_MARKS = (USAGE_HOLD_MARK, USAGE_WARN_MARK)
 
 def owner_stop_reason(card_id):
     return "%s - continue with /crew-unstuck %s" % (OWNER_STOP_MARK, card_id)
+
+
+def owner_take_reason(card_id):
+    return "%s - finish with /crew-done %s, or /crew-resume %s to hand it back" % (OWNER_TAKE_MARK, card_id, card_id)
+
+
+def taken_by_owner(db, card_id):
+    return _parked_event(db, card_id, (OWNER_TAKE_MARK,))
 
 
 def _parked_event(db, card_id, marks):
@@ -2919,7 +2931,7 @@ def parked_by_owner(db, card_id):
     park alone. Automatic release must call parked_by_usage instead, so this broader predicate can never release an
     owner's stop or question. An unblock newer than the park makes both predicates false at once.
     """
-    parked = _parked_event(db, card_id, (OWNER_STOP_MARK,) + USAGE_PARK_MARKS)
+    parked = _parked_event(db, card_id, (OWNER_STOP_MARK, OWNER_TAKE_MARK) + USAGE_PARK_MARKS)
     return parked["event"] if parked else 0
 
 
@@ -3317,8 +3329,11 @@ def resume_entries(board=None):
     owner's), a park on top of a block (resuming it would skip that block), or triage; "blocked" - blocked for
     any other reason. Plain-bodied cards are never listed; a board that cannot be read is skipped."""
     out = []
-    for slug in ([board] if board else live_boards()):
-        db = board_db_path(slug)
+    slugs = [board] if board else live_boards()
+    if kanban_pin():
+        slugs = [resolve_board()[0]]
+    for slug in slugs:
+        db = kanban_db(slug) if kanban_pin() else board_db_path(slug)
         if not db or not os.path.exists(db):
             continue
         try:
@@ -3338,12 +3353,16 @@ def resume_entries(board=None):
                      "command": "/crew-resume %s" % cid}
             wait = owner_wait(db, cid)
             held_usage = parked_by_usage(db, cid)
+            held_take = taken_by_owner(db, cid)
             parked = parked_by_owner(db, cid) and not held_usage
             if status == "triage":
                 entry.update(kind="needs-you", why="the coordinator could not unstick it: in triage")
+            elif held_take and not wait["held"]:
+                entry.update(kind="taken", why="taken by you (/crew-take)",
+                             command="/crew-resume %s" % cid)
             elif wait["ask"]:
                 entry.update(kind="needs-you", why="the coordinator asked you" + (", then you stopped it" if parked
-                                                                                 else ""), ask=wait["ask"])
+                                                                                  else ""), ask=wait["ask"])
             elif parked and wait["held"]:
                 entry.update(kind="needs-you", why="blocked before you stopped it: %s" % wait["held"][:100])
             elif held_usage and not wait["ask"] and not wait["held"]:
@@ -3391,6 +3410,9 @@ def resume_text(target=None, board=None, dry_run=False):
             lines.append("%s  %s" % (e["board"], done))
         elif e["kind"] == "usage-held":
             lines.append("held by the usage governor: %s  %s  %s  -> %s" % (e["board"], e["id"], e["why"], e["command"]))
+        elif e["kind"] == "taken":
+            lines.append("taken by you: %s  %s  %s  -> %s (resume all leaves it; /crew-resume %s hands it back)"
+                         % (e["board"], e["id"], e["why"], "/crew-done %s" % e["id"], e["id"]))
         elif e["kind"] == "needs-you":
             lines.append("needs you: %s  %s  %s%s" % (e["board"], e["id"], e["why"],
                                                       (" - " + e["ask"]) if e["ask"] else ""))
@@ -3398,6 +3420,402 @@ def resume_text(target=None, board=None, dry_run=False):
         else:
             lines.append("not touched (not parked by you): %s  %s  %s  -> %s"
                          % (e["board"], e["id"], e["why"], e["command"]))
+    return "\n".join(lines)
+
+
+def card_workspace(card_id):
+    row = next((c for c in adopt_cards(card_home_board(card_id), card_id=card_id)), None)
+    if row is None:
+        return "", ""
+    return (str(row.get("workspace_kind") or "").strip(), str(row.get("workspace_path") or "").strip())
+
+
+def _git_text(path, args):
+    try:
+        done = subprocess.run(["git", "-C", path] + args, capture_output=True, text=True, timeout=30,
+                              encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return (done.stdout or "").strip() if done.returncode == 0 else ""
+
+
+def _worker_notes_span(body):
+    lines = (body or "").split("\n")
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*Worker notes:\s*$", ln):
+            end = i + 1
+            while end < len(lines):
+                if not lines[end].strip() and any(re.match(r"^\s*[A-Za-z][^:]{0,40}:", lines[j])
+                                                  for j in range(end + 1, min(end + 2, len(lines)))):
+                    break
+                end += 1
+            return i, end
+    return None
+
+
+def human_body(body):
+    span = _worker_notes_span(body)
+    if not span:
+        return body or ""
+    lines = (body or "").split("\n")
+    kept = lines[:span[0]] + lines[span[1]:]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
+def _contract_brief(body):
+    keys = (("GOAL", "Goal"), ("Artifact", "Artifact"), ("Lands at", "Lands at"),
+            ("Constraints", "Constraints"), ("Done when", "Done when"))
+    lines = []
+    for key, label in keys:
+        value = field(body, key)
+        if value:
+            lines.append("%s: %s" % (label, value))
+    units = [u.strip() for u in (field(body, "Units") or "").split("|") if u.strip()]
+    if not units:
+        inside = False
+        for line in (body or "").splitlines():
+            if line.startswith("Units ("):
+                inside = True
+            elif inside and re.match(r"^\s+-\s+\S", line):
+                units.append(line.strip()[2:].strip())
+            elif inside:
+                break
+    if units:
+        lines.append("Units:")
+        lines += ["  - %s" % u for u in units]
+    cmd = proof_cmd(body) or (re.search(r"^\s*proof command:\s*(.+)$", body or "", re.M | re.I).group(1).strip()
+                              if re.search(r"^\s*proof command:\s*(.+)$", body or "", re.M | re.I) else "")
+    lines.append("proof command: %s" % cmd if cmd else "proof command: (none named)")
+    return "\n".join(lines)
+
+
+def card_comments(db, card_id, limit=3):
+    if not db:
+        return []
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+        try:
+            have = {r[1] for r in conn.execute("pragma table_info(task_comments)")}
+            if not {"body", "created_at"} <= have:
+                return []
+            rows = conn.execute("select author, body from task_comments where task_id = ? order by created_at desc, id desc limit ?",
+                                (card_id, limit)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return [{"author": a or "", "body": b or ""} for a, b in rows]
+
+
+def take_brief(card_id, board=None):
+    with on_board(board or card_home_board(card_id)):
+        row = card_row(card_id)
+        if not row:
+            return "no such card: %s" % card_id
+        _, title, status, _, body = row
+        slug = resolve_board(board=board)[0] if (board or card_home_board(card_id)) else resolve_board()[0]
+        kind, path = card_workspace(card_id)
+        lines = ["%s  %s" % (card_id, title or ""), "board: %s  status: %s" % (slug, status)]
+        if path:
+            lines.append("workspace: %s (%s)" % (path, kind or "path"))
+            branch = _git_text(path, ["branch", "--show-current"])
+            if branch:
+                lines.append("branch: %s" % branch)
+            head = _git_text(path, ["rev-parse", "--short", "HEAD"])
+            if head:
+                lines.append("HEAD: %s" % head)
+            status_out = _git_text(path, ["status", "--short"])
+            lines.append("git status --short:")
+            lines.append(status_out if status_out else "(clean)")
+            stat = _git_text(path, ["diff", "--stat", "HEAD"])
+            if stat:
+                lines.append("uncommitted diff stat:")
+                lines.append(stat)
+        else:
+            lines.append("workspace: none recorded; repo path: %s" % (project_primary() or os.getcwd()))
+        if is_crew_body(body):
+            lines += ["", "Contract:"]
+            lines.append(_contract_brief(body))
+        else:
+            lines += ["", "Body:"]
+            lines.append(human_body(body))
+        if is_crew_body(body):
+            stripped = human_body(body)
+            if stripped != body:
+                lines.append("(worker notes omitted)")
+        comments = card_comments(kanban_db(), card_id)
+        if comments:
+            lines += ["", "Amendments:"]
+            for c in reversed(comments):
+                lines.append("- [%s] %s" % (c["author"], " ".join(c["body"].split())))
+        return "\n".join(lines)
+
+
+def take_text(card_id, board=None, force=False):
+    refusal = owner_only_refusal("taking a card")
+    if refusal:
+        return "refused: %s" % refusal
+    if board and not board_is_live(board):
+        return "no such board: %s" % board
+    with on_board(board or card_home_board(card_id)):
+        row = card_row(card_id)
+        if not row:
+            return "no such card: %s" % card_id
+        status = row[2]
+        if status in ("done", "archived"):
+            return "refused: %s is %s" % (card_id, status)
+        db = kanban_db()
+        if taken_by_owner(db, card_id):
+            return take_brief(card_id, board)
+        if status == "running" and not force:
+            return ("refused: %s is running. Re-run with /crew-take %s --force to stop the worker first."
+                    % (card_id, card_id))
+        import crew_stop
+        if status == "running" and force:
+            with crew_stop.on_db(db):
+                card = next((c for c in adopt_cards(board, card_id=card_id)), None)
+                if card:
+                    _lines, ok, _facts = crew_stop.stop_card(card, dry=False, reason=owner_take_reason(card_id))
+                    if not ok:
+                        return "refused: could not stop the running worker on %s" % card_id
+        if parked_by_owner(db, card_id) and not taken_by_owner(db, card_id):
+            lifted = _kanban(["unblock", card_id])
+            if lifted.returncode != 0:
+                return ("refused: %s is parked by its owner stop / the usage governor and could not be "
+                        "lifted to take it: %s" % (card_id, ((lifted.stderr or lifted.stdout or "").strip()[-200:])))
+        with crew_stop.on_db(db):
+            word, out = crew_stop.park_card(card_id, False, reason=owner_take_reason(card_id))
+        if word not in ("blocked", "scheduled", "block", "schedule", "already parked"):
+            return "refused: could not take %s: %s %s" % (card_id, word, out[:200])
+        try:
+            kb, conn = kb_conn(db)
+            try:
+                kb.add_comment(conn, card_id, "owner", "taken by the owner (crew-take)")
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        _append_card_event(card_id, "crew_take", {"by": OWNER_BY, "ts": time.time()}, db=db)
+        return take_brief(card_id, board)
+
+
+def done_text(card_id, board=None, summary=None, override=None, timeout=300):
+    refusal = owner_only_refusal("marking a card done")
+    if refusal:
+        return 4, "refused: %s" % refusal
+    if override is not None and len((override or "").strip()) < 10:
+        return 4, "refused: --override needs a reason of at least 10 characters"
+    if board and not board_is_live(board):
+        return 4, "no such board: %s" % board
+    with on_board(board or card_home_board(card_id)):
+        row = card_row(card_id)
+        if not row:
+            return 4, "no such card: %s" % card_id
+        body = row[4] or ""
+        db = kanban_db()
+        taken = bool(taken_by_owner(db, card_id))
+        if not taken and not override:
+            return 4, ("refused: %s is not taken by you. Take it first (/crew-take %s), or pass "
+                       "--override \"<reason>\"." % (card_id, card_id))
+        _kind, path = card_workspace(card_id)
+        cmd = close_proof_command(card_id)
+        proof_state = "none"
+        lines = []
+        if cmd:
+            proof_state = "FAIL"
+            t0 = time.time()
+            run = crew_safety.run_proof(cmd, path or None, timeout, crew_safety.proof_mode(card_id, cmd), card=card_id)
+            shown = sanitize_text(run.out, 4000) if run.out else ""
+            lines += ["proof command: %s" % cmd, "rc=%s" % run.rc]
+            if run.blocked:
+                lines.append("proof BLOCKED: %s" % run.blocked)
+            elif shown:
+                lines.append("proof output:")
+                lines.append(shown)
+            if not run.blocked:
+                record_verdict(card_id, cmd, run.rc, run.out or "", time.time() - t0, by=OWNER_BY)
+            if run.rc == 0 and not run.blocked:
+                proof_state = "PASS"
+        if proof_state == "PASS":
+            okc, why = close_check(card_id, body, claimed_at(card_id))
+            if not okc:
+                lines.append("close check still refuses: %s" % why)
+                return 1, "\n".join(lines)
+            text = summary or _default_done_summary(card_id, path)
+            r = _kanban(["complete", card_id, "--summary", text])
+            if r.returncode != 0:
+                lines.append("complete refused: %s" % ((r.stderr or r.stdout or "").strip()[-300:]))
+                return 1, "\n".join(lines)
+            lines.append("done: %s completed (proof PASS)." % card_id)
+            _append_card_event(card_id, "crew_done", {"by": OWNER_BY, "proof": proof_state, "ts": time.time()}, db=db)
+            return 0, "\n".join(lines)
+        if override:
+            reason = " ".join((override or "").split())
+            comment = "owner override: %s; proof was %s" % (reason, proof_state if proof_state != "PASS" else "PASS")
+            text = summary or _default_done_summary(card_id, path)
+            try:
+                kb, conn = kb_conn(db)
+                try:
+                    kb.add_comment(conn, card_id, "owner", comment)
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+            _append_card_event(card_id, "crew_done_override",
+                               {"by": OWNER_BY, "reason": reason, "proof": proof_state, "ts": time.time()}, db=db)
+            r = _kanban(["complete", card_id, "--force", "--summary", text])
+            if r.returncode != 0:
+                r = _kanban(["complete", card_id, "--summary", text])
+            if r.returncode != 0:
+                lines.append("complete refused: %s" % ((r.stderr or r.stdout or "").strip()[-300:]))
+                return 1, "\n".join(lines)
+            lines.append("done: %s completed by owner override (proof was %s)." % (card_id, proof_state))
+            return 0, "\n".join(lines)
+        lines.append("proof %s: %s is not closed." % (proof_state, card_id))
+        if cmd:
+            lines.append("To close anyway: /crew-done %s --override \"<reason at least 10 chars>\"" % card_id)
+        else:
+            lines.append("This card has no owner-confirmed proof command. To close anyway: "
+                         "/crew-done %s --override \"<reason at least 10 chars>\"" % card_id)
+        return 1, "\n".join(lines)
+
+
+def _default_done_summary(card_id, path):
+    if path:
+        head = _git_text(path, ["rev-parse", "--short", "HEAD"])
+        stat = _git_text(path, ["diff", "--stat", "HEAD"]).splitlines()
+        tail = stat[-1].strip() if stat else "no uncommitted diff"
+        if head:
+            return "owner finished %s at %s (%s)" % (card_id, head, tail)
+    return "owner finished %s" % card_id
+
+
+def held_entries(board=None):
+    out = []
+    slugs = [board] if board else live_boards()
+    if kanban_pin():
+        slugs = [board] if board else [resolve_board()[0]]
+    for slug in slugs:
+        db = kanban_db(slug) if kanban_pin() else board_db_path(slug)
+        if not db or not os.path.exists(db):
+            continue
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+            try:
+                rows = conn.execute(
+                    "select id, title, status, body, workspace_path, last_failure_error from tasks "
+                    "where status not in ('done','archived')").fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+        for cid, title, status, body, ws, err in rows:
+            why = ""
+            if parked_by_usage(db, cid):
+                why = usage_hold_text(db, cid)
+            elif status == "blocked" and _is_auth_block(db, cid, err):
+                why = "provider credential rejected: re-add the key, then take it yourself"
+                w = owner_wait(db, cid)
+                if w.get("held"):
+                    why = w["held"][:160]
+            elif status == "blocked" and _is_transient_heal_block(db, cid):
+                w = owner_wait(db, cid)
+                why = w.get("held") or "blocked transient by the heal"
+            if not why and _crashed_dirty(db, cid, ws):
+                why = "newest run ended crashed/gave_up/timed_out with uncommitted work"
+            if why:
+                out.append({"board": slug, "id": cid, "title": title or "", "why": why,
+                            "workspace": ws or "", "command": "/crew-take %s" % cid})
+    return out
+
+
+def _is_auth_block(db, cid, err=""):
+    text = "%s" % (err or "")
+    md = failure_policy()
+    words = md.get("auth_words") if isinstance(md, dict) else None
+    if words and any(w.lower() in text.lower() for w in words if isinstance(w, str)):
+        return True
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+        try:
+            ev = conn.execute("select payload from task_events where task_id = ? and kind = 'blocked' "
+                              "order by id desc limit 1", (cid,)).fetchone()
+            heal = conn.execute("select payload from task_events where task_id = ? and kind = 'self_heal' "
+                                "order by id desc limit 5", (cid,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    reason = ""
+    if ev:
+        try:
+            reason = str((json.loads(ev[0] or "{}") or {}).get("reason") or "")
+        except ValueError:
+            reason = ""
+    for row in heal:
+        try:
+            data = json.loads(row[0] or "{}") or {}
+        except ValueError:
+            continue
+        if data.get("class") == "auth":
+            return True
+    return "credential rejected" in reason.lower() or "re-add the key" in reason.lower()
+
+
+def _is_transient_heal_block(db, cid):
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+        try:
+            bk = conn.execute("select block_kind from tasks where id = ?", (cid,)).fetchone()
+            heal = conn.execute("select payload from task_events where task_id = ? and kind = 'self_heal' "
+                                "order by id desc limit 5", (cid,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    if not bk or (bk[0] or "") != "transient":
+        return False
+    for row in heal:
+        try:
+            data = json.loads(row[0] or "{}") or {}
+        except ValueError:
+            continue
+        if "blocked transient" in str(data.get("outcome") or "") or "blocked transient" in str(data.get("action") or ""):
+            return True
+    return False
+
+
+def _crashed_dirty(db, cid, ws):
+    if not ws:
+        return False
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+        try:
+            row = conn.execute("select outcome, status from task_runs where task_id = ? order by id desc limit 1",
+                               (cid,)).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    if not row:
+        return False
+    outcome = (row[0] or row[1] or "").lower()
+    if outcome not in ("crashed", "gave_up", "timed_out"):
+        return False
+    return bool(_git_text(ws, ["status", "--short"]))
+
+
+def held_text(board=None):
+    entries = held_entries(board)
+    if not entries:
+        return "held - you could take these:\n(none)"
+    lines = ["held - you could take these:"]
+    for e in entries:
+        lines.append("%s  %s  %s  why: %s%s  -> %s"
+                     % (e["board"], e["id"], e["title"][:60], e["why"],
+                        ("  workspace: " + e["workspace"]) if e["workspace"] else "", e["command"]))
     return "\n".join(lines)
 
 
@@ -3426,7 +3844,7 @@ def adopt_cards(board=None, card_id=None, statuses=None):
     conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
     try:
         have = {r[1] for r in conn.execute("pragma table_info(tasks)")}
-        want = ("id", "title", "status", "assignee", "body", "workspace_path", "project_id", "created_by",
+        want = ("id", "title", "status", "assignee", "body", "workspace_path", "workspace_kind", "project_id", "created_by",
                 "claim_lock")
         cols = ", ".join(c if c in have else "null as %s" % c for c in want)
         sql, args = "select %s from tasks" % cols, ()
@@ -4046,6 +4464,15 @@ def main():
                                        "wherever it lives; all resumes every card /crew-stop parked")
     rs.add_argument("target", nargs="?", default=None, help="a card id or all")
     rs.add_argument("--dry-run", action="store_true")
+    tk = sub.add_parser("take", help="park a card for the owner and print the human brief (owner-only)")
+    tk.add_argument("--card", required=True)
+    tk.add_argument("--force", action="store_true", help="stop a running worker first, then take")
+    dn = sub.add_parser("done", help="run the card's own proof and close it on PASS (owner-only; --override closes on FAIL/none)")
+    dn.add_argument("--card", required=True)
+    dn.add_argument("--summary", default=None)
+    dn.add_argument("--override", default=None, metavar="REASON", help="close despite FAIL/none, recorded (min 10 chars)")
+    dn.add_argument("--timeout", type=int, default=300)
+    sub.add_parser("held", help="cards you could take: governor holds, dead-key blocks, transient heals, crashed dirty work (read-only)")
     s = sub.add_parser("show-contract")
     s.add_argument("--card", required=True)
     ad = sub.add_parser("adopt", help="turn a plain card into a crew card in place (or --supersede it); prints the plan "
@@ -4175,6 +4602,17 @@ def run_command(args):
             return 0
         if args.cmd == "resume":
             print(resume_text(args.target, board=args.board, dry_run=args.dry_run))
+            return 0
+        if args.cmd == "take":
+            print(take_text(args.card, board=args.board, force=args.force))
+            return 0
+        if args.cmd == "done":
+            rc, text = done_text(args.card, board=args.board, summary=args.summary,
+                                 override=args.override, timeout=args.timeout)
+            print(text)
+            return rc
+        if args.cmd == "held":
+            print(held_text(board=args.board))
             return 0
         if args.cmd == "adopt":
             return cmd_adopt(args)

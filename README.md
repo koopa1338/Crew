@@ -336,6 +336,8 @@ at once. The **Hermes web UI** dashboard tab runs the same app too.
 | `/crew-proof <card> <yes\|brave>` | Answer a card's proof question: `yes` accepts a proposed proof command, `brave` runs a blocked one. No model call. |
 | `/crew-diagnose [state]` | Read-only: every card in that state, why it is there and how it would resume. |
 | `/crew-lineup [use\|show\|add\|save\|default]` | Show or switch the crew's writer roles (see [Lineups](#lineups-specialised-crews)). No model call. |
+| `/crew-take <card> [--force]` | Take a card yourself: park it for the owner (`taken by owner`), print the human brief (contract, workspace, `git status`, uncommitted diff, amendments). Owner-only; `--force` stops a running worker first. |
+| `/crew-done <card> [--override REASON]` | Finish a card you took: run its own proof command, print the real output, close on PASS. `--override "reason"` (10+ chars) closes on FAIL or with no proof, recorded on the card. Owner-only. |
 
 Or paste this into an agent and let it set crew up for you:
 
@@ -358,6 +360,34 @@ holds it.
 - `/crew-adopt <card>`: turn a plain card into a crew card (plan first, `apply` is owner-only).
 - `/crew-stop --board SLUG` or `--all`: park every open crew card on one board or on every live board; plain cards
   are never touched.
+
+- `/crew-status` also ends with a `held - you could take these` section (`crew_card.py held` is the same list):
+  governor holds, dead-key blocks, transient heal blocks, and crashed runs with a dirty worktree, each with
+  the exact `/crew-take <id>` command.
+
+### Taking a card yourself
+
+When model usage is exhausted you can finish any card by hand, under the same contract and the same proof.
+`/crew-take <card> [--board SLUG] [--force]` parks the card with the `taken by owner` mark (no worker claims
+it; coordinator, heal, notify and the governor leave it alone; `/crew-resume all` never releases it) and
+prints only the human brief: id/title/board, workspace path and branch, `git status --short` and the
+uncommitted diff stat, the contract fields (Goal, Artifact, Lands at, Constraints, Units, Done when, proof
+command) or the plain body verbatim, and the newest three comments as Amendments. A `Worker notes:` trailer
+in the body is worker-only and omitted from the brief. `--force` stops a running worker with the `/crew-stop`
+machinery first; done and archived cards are refused. Taking is idempotent and records one
+`taken by the owner (crew-take)` comment plus an event.
+
+`/crew-done <card> [--summary TEXT] [--override REASON] [--board SLUG]` runs the card's own proof command
+(never one from an argument) through the one proof runner, in the card's workspace, and prints its real
+output. PASS records the verdict where `crew_verdict` records it, completes the card (summary from
+`--summary`, else the branch head and diff stat) and clears the take. FAIL does not close; it says which
+check failed and the exact `--override` form. `--override` needs a reason of at least 10 characters, closes
+even on FAIL or with no proof command (the `--force` semantics of an `owner_close`), and records
+`owner override: <reason>; proof was FAIL|none` on the card; the coordinator's audit then leaves the card
+alone. `/crew-done` refuses a card that is not taken by you unless `--override` is given. Both commands are
+owner-only: from inside a card's run they refuse, like adopt apply, and an agent/tool call must never run
+them. Rollback: `/crew-resume <card>` releases a take (`hermes kanban unblock <card>` also works); revert
+the feature commit.
 
 To run this fork instead of the upstream plugin: `hermes plugins install koopa1338/Crew` (origin is
 https://github.com/koopa1338/Crew).

@@ -914,6 +914,12 @@ def audit_completion(ctx, card, event):
     if any(d.get("decision") in ("owner_close", "audit") and d.get("for_event") == event["id"]
            for d in decisions_of(ctx, card["id"])):
         return {"detail": "completion already audited"}
+    if card_events(ctx, card["id"], ("crew_done_override",)):
+        dec = {"decision": "owner_close", "why": "closed by the owner's recorded override (/crew-done)"}
+        if ctx.dry:
+            return {"action": "would owner_close", "detail": "owner override"}
+        record_decision(ctx, card, event, dec, "owner override", True)
+        return {"action": "owner_close", "detail": "owner override"}
     ok, why = crew_card.close_check(card["id"], card.get("body"), crew_card.claimed_at(card["id"], event["id"]))
     if ok:
         return audit_proof(ctx, card, event)

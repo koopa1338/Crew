@@ -68,9 +68,9 @@ run at any time.
 
 Twelve entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
 command's handler can only return text and cannot start a turn, so a pass that needs the model is a
-skill. `/crew-status`, `/crew-boards`, `/crew-usage`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-adopt`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
-`/crew-lineup` are plugin commands, deterministic and free of any model call: the option is in the command
-name, so `/help` and the platform command menus list exactly these twelve (the historical menu table keeps
+skill. `/crew-status`, `/crew-boards`, `/crew-usage`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-adopt`, `/crew-unstuck`, `/crew-safety`, `/crew-proof`,
+`/crew-lineup`, `/crew-take` and `/crew-done` are plugin commands, deterministic and free of any model call: the option is in the command
+name, so `/help` and the platform command menus list exactly these (the historical menu table keeps
 `/crew-usage` as an explicitly registered extra).
 Everything else the owner once typed is gone: the coordinator loop heals, retries and asks, and the install
 and role checks are `python3 install.py --check [--profile NAME]` (`hermes plugins doctor crew` only validates
@@ -147,6 +147,40 @@ that the plugin loads and registers; it reports nothing about roles, crons or pr
                            never followed silently
 - `/crew-unstuck <card id>`  one card, on whichever board holds it (the alias of `/crew-resume <card id>`): a card the coordinator gave up on goes back in the queue: out of triage with
                            no change (the kernel's `specify_triage_task`), or `hermes kanban unblock` (also how a parked card continues, with its whole history)
+- `/crew-take <card id> [--board SLUG] [--force]`  take any card yourself (owner-only: refused inside a
+                           card's run, and an agent/tool call must never run it). Parks the card with the
+                           `taken by owner` mark beside the `/crew-stop` mark, so `parked_by_owner` matches
+                           it: no worker claims it and coordinator, heal, notify and the usage governor leave
+                           it alone. `/crew-resume` lists it as `taken by you`; `resume all` does not release
+                           it - only `/crew-resume <card>`, `hermes kanban unblock <card>` or `/crew-done` does.
+                           Refuses done/archived and (without `--force`) running cards; `--force` stops the
+                           worker with `crew_stop.stop_card` first. Prints only the human brief: id/title/
+                           board, workspace path and branch, `git status --short` and the uncommitted diff
+                           stat (never a reset or clean), then for a crew card the contract fields (Goal,
+                           Artifact, Lands at, Constraints, Units, Done when, proof command) rendered from the
+                           body, for a plain/adopted card the body verbatim, and the newest three comments
+                           under `Amendments`. A `Worker notes:` trailer (rendered by `render_body` from
+                           `worker_notes`) is worker-only and omitted; cards without it print in full. Records
+                           one `taken by the owner (crew-take)` comment and a `crew_take` event; idempotent
+                           when already taken. `crew_card.py take --card ID [--force]` is the same
+- `/crew-done <card id> [--summary TEXT] [--override REASON] [--board SLUG]`  finish a card you took
+                           (owner-only, same refusal). Refuses a card not taken by the owner unless
+                           `--override` is given. Runs the card's own proof command - the owner-confirmed
+                           snapshot via `close_proof_command`, never an argument - through
+                           `crew_safety.run_proof` in the card's workspace and prints its real (sanitized)
+                           output. PASS records the verdict where `crew_verdict` records it (`by=owner`; the
+                           close rule counts it), completes the card (`--summary`, else head sha + diff stat)
+                           and clears the take. FAIL (or no proof command) does not close: it names the failed
+                           check and the exact `--override` form. `--override REASON` (at least 10 characters)
+                           closes even on FAIL/none with `--force` semantics, records a `crew_done_override`
+                           event and the visible comment `owner override: <reason>; proof was FAIL|none`.
+                           The coordinator audit turns a `crew_done_override` completion into an `owner_close`
+                           decision and never re-runs or reopens it. `crew_card.py done --card ID
+                           [--summary T] [--override R]` is the same; `crew_card.py held` lists the held cards
+                           (governor holds, `needs_owner` dead-key blocks, transient heal blocks, crashed/
+                           gave_up/timed_out runs with a dirty worktree: id, title, why, workspace, exact
+                           `/crew-take <id>`), and `/crew-status` ends with the same
+                           `held - you could take these` section. Read-only
 - `/crew-safety [brave|safe]`  no argument shows the proof safety mode; `brave` sets `approvals.mode: off`
                            in the crew role profiles, `safe` restores what each had before
 - `/crew-proof <card id> <yes|brave>`  the owner's answer to a proof question: `yes` accepts the proof command

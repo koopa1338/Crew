@@ -80,7 +80,7 @@ ISOLATED = {
     "crew_intake_create_proof.py", "crew_diagnose_proof.py", "crew_notify_proof.py",
     "crew_permissions_proof.py", "crew_route_trail_proof.py", "crew_parity_check.py",
     "crew_role_platforms_proof.py", "crew_option_commands_proof.py", "crew_panel_steps_proof.py",
-    "crew_signature_gate.py", "crew_usage_proof.py", "crew_failure_policy_proof.py",
+    "crew_signature_gate.py", "crew_usage_proof.py", "crew_failure_policy_proof.py", "crew_take_proof.py",
 }
 # Per-proof ceilings above the runner's default: this proof is a few dozen real `hermes kanban` CLI starts,
 # each seconds on an idle box and far more on a loaded one, so the default 600 s was the wall it hit.

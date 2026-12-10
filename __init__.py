@@ -78,7 +78,7 @@ USAGE = ("Usage: /crew <what you want>  (intake, asks its questions) | /crew-sta
          " | /crew-usage | /crew-graph <card id|latest> [--watch N | --html [PATH]] | /crew-stop [<card id>] [--archive] [--dry-run]"
          " | /crew-resume [<card id>|all] [--board SLUG] [--dry-run] | /crew-adopt <card id|--board SLUG --all-plain>"
          " [field=value ...] [apply] | /crew-unstuck <card id>"
-         " | /crew-diagnose [state]  (read-only)")
+         " | /crew-diagnose [state]  (read-only) | /crew-take <card id> [--force] | /crew-done <card id> [--override REASON]")
 
 # One slash command per option: the option lives in the command name, so /crew-status takes no
 # argument and an argument-less option is discoverable in /help instead of hidden behind a sub.
@@ -112,6 +112,12 @@ COMMANDS = [
     ("crew-lineup", "lineup", "[use NAME | default | show NAME | add <url|path> | save NAME | uninstall NAME]",
      "The crew's writer roles: no argument shows the lineup and the ones available, use NAME switches in the "
      "background, uninstall NAME removes its role profiles (the lineup file stays)"),
+    ("crew-take", "take", "<card id> [--board SLUG] [--force]",
+     "Take a card yourself: park it for the owner, print the human brief (contract, workspace, uncommitted work); "
+     "finish it with /crew-done, hand it back with /crew-resume <card>"),
+    ("crew-done", "done", "<card id> [--summary TEXT] [--override REASON] [--board SLUG]",
+     "Finish a card you took: run its own proof command, print the real output, close on PASS "
+     "(--override closes on FAIL or with no proof, with a recorded reason)"),
 ]
 
 # Kept beside the historical COMMANDS table so existing menu-order consumers do not silently change. register() adds
@@ -254,7 +260,12 @@ def _cmd_status(rest=""):
             return "Usage: /crew-status [--board SLUG | --all]"
         i += 1
     try:
-        return tool.status_text(board=board, all_boards=all_boards)
+        text = tool.status_text(board=board, all_boards=all_boards)
+        try:
+            text = text + "\n\n" + tool.held_text(board=board)
+        except Exception:
+            pass
+        return text
     except Exception as exc:  # noqa: BLE001 - a status read must never break the chat turn
         return "crew-status failed: %s" % exc
 
@@ -476,11 +487,79 @@ def _cmd_proof(rest):
         return "crew-proof failed: %s" % exc
 
 
+def _cmd_take(rest=""):
+    tool = _card_tool()
+    if tool is None:
+        return "crew_card.py not found - run install.py --check"
+    usage = "Usage: /crew-take <card id> [--board SLUG] [--force]"
+    try:
+        words = shlex.split(rest or "")
+    except ValueError as exc:
+        return "%s\n(%s)" % (usage, exc)
+    board, force, card, i = None, False, None, 0
+    while i < len(words):
+        w = words[i]
+        if w == "--force":
+            force = True
+        elif w == "--board" and i + 1 < len(words):
+            board, i = words[i + 1], i + 1
+        elif not w.startswith("-") and card is None:
+            card = w
+        else:
+            return usage
+        i += 1
+    if not card:
+        return usage
+    try:
+        return tool.take_text(card, board=board, force=force)
+    except ValueError as exc:
+        return "refused: %s" % exc
+    except Exception as exc:
+        return "crew-take failed: %s" % exc
+
+
+def _cmd_done(rest=""):
+    tool = _card_tool()
+    if tool is None:
+        return "crew_card.py not found - run install.py --check"
+    usage = ("Usage: /crew-done <card id> [--summary TEXT] [--override REASON] [--board SLUG]")
+    try:
+        words = shlex.split(rest or "")
+    except ValueError as exc:
+        return "%s\n(%s)" % (usage, exc)
+    board, summary, override, card, i = None, None, None, None, 0
+    while i < len(words):
+        w = words[i]
+        if w in ("--summary", "--override", "--board") and i + 1 < len(words):
+            if w == "--summary":
+                summary = words[i + 1]
+            elif w == "--override":
+                override = words[i + 1]
+            else:
+                board = words[i + 1]
+            i += 1
+        elif not w.startswith("-") and card is None:
+            card = w
+        else:
+            return usage
+        i += 1
+    if not card:
+        return usage
+    try:
+        _rc, text = tool.done_text(card, board=board, summary=summary, override=override)
+        return text
+    except ValueError as exc:
+        return "refused: %s" % exc
+    except Exception as exc:
+        return "crew-done failed: %s" % exc
+
+
 def _option_handler(action):
     """One slash command per option: the name carries the option, the text after it is its args."""
     run = {"status": _cmd_status, "overview": _cmd_boards, "graph": _cmd_graph, "unstuck": _cmd_unstuck, "resume": _cmd_resume, "adopt": _cmd_adopt,
            "stop": lambda rest: _cmd_maintenance("stop", rest), "safety": _cmd_safety,
-           "proof": _cmd_proof, "lineup": _cmd_lineup, "usage": _cmd_usage}[action]
+           "proof": _cmd_proof, "lineup": _cmd_lineup, "usage": _cmd_usage, "take": _cmd_take,
+           "done": _cmd_done}[action]
 
     def handler(raw_args):
         return run((raw_args or "").strip())
@@ -757,6 +836,7 @@ VERIFIER_WRITE_RX = re.compile(
 # Consent and board state change only through the kernel tools and crew scripts, never a raw shell write.
 BOARD_WRITE_RX = re.compile(r"\bsqlite3\b|\b(?:owner_proof_answer|proof_confirm|task_events|kanban\.db|kanban_db)\b",
                             re.I)
+TAKE_WRITE_RX = re.compile(r"\bcrew[-_]?(?:take|done)\b|take_text|done_text|crew_done_override", re.I)
 
 
 # The same write arriving as a FILE: a shell it cannot name the board in, but a script it writes can. A write whose
@@ -1503,6 +1583,16 @@ def crew_tool_guard(tool_name=None, args=None, **kwargs):
                            "that names sqlite3, kanban.db, task_events, proof_confirm or owner_proof_answer is "
                            "refused, even a read. To read a card (its proof command, runs and last 50 events), "
                            "call kanban_show(task_id=...)."}
+    if role in crew_roles and tool_name == "terminal" and TAKE_WRITE_RX.search(str((args or {}).get("command") or "")):
+        return {"action": "block",
+                "message": "/crew-take and /crew-done are the owner's alone: an agent/tool call must never run "
+                           "them (ask the owner to finish the card by hand)."}
+    if role in crew_roles and tool_name in FILE_WRITE_TOOLS:
+        body = " ".join(str((args or {}).get(k) or "") for k in ("content", "patch", "new_string", "new_str", "old_string"))
+        if TAKE_WRITE_RX.search(body):
+            return {"action": "block",
+                    "message": "/crew-take and /crew-done are the owner's alone: an agent/tool call must never run "
+                               "them (ask the owner to finish the card by hand)."}
     if role in writer_roles and _writes_crew_dir(tool_name, args):
         return {"action": "block",
                 "message": "proof files belong to the verifier: %s writes under .crew/ are refused (reading is "

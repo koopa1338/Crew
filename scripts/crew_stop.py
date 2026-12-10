@@ -338,7 +338,9 @@ def park_card(card_id, dry, reason=None):
     reason = reason or crew_card.owner_stop_reason(card_id)
     if status == "running" and reason.startswith(crew_card.USAGE_PARK_MARKS):
         return "not parked (running)", ""
-    if crew_card.parked_by_owner(KANBAN_DB, card_id):
+    if crew_card.parked_by_owner(KANBAN_DB, card_id) and not (
+            reason.startswith(crew_card.OWNER_TAKE_MARK)
+            and not crew_card.taken_by_owner(KANBAN_DB, card_id)):
         return "already parked", ""
     if status in ("running", "ready"):
         argv = ["block", card_id, "--kind", park_kind(card_id), reason]
@@ -355,7 +357,7 @@ def park_card(card_id, dry, reason=None):
     return argv[0] if done.returncode == 0 else "%s refused" % argv[0], (done.stdout + done.stderr).strip()
 
 
-def stop_card(card, dry=False, archive=False):
+def stop_card(card, dry=False, archive=False, reason=None):
     """One card, in the order the docstring promises. Returns (report, ok, json facts)."""
     card_id = card["id"]
     before = snapshot(card_id)
@@ -372,7 +374,7 @@ def stop_card(card, dry=False, archive=False):
         _archived, archive_msg = archive_card(card_id, dry)
         park_word = "archived"
     else:
-        park_word, archive_msg = park_card(card_id, dry)
+        park_word, archive_msg = park_card(card_id, dry, reason=reason)
     after = snapshot(card_id) if not dry else before
     # a killed worker that still answers (the guard refused it, or the signal did not land) is the
     # one thing a stop may not report as done

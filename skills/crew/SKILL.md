@@ -255,6 +255,8 @@ install koopa1338/Crew`.
 and names the ones that wait on the owner. `--dry-run` changes nothing. Never unblock anything yourself in the
 intake: point the owner at these.
 
+`/crew-take` and `/crew-done` are owner-only (the engineer finishes a card himself when usage is exhausted): the agent must never run them.
+
 `/crew-usage` is read-only: it shows the shared allowance meters and governor level and changes no card. The intake
 does not stop, park, release or otherwise act on a usage hold itself; the dispatcher-tick governor owns that. A
 `usage-hold until <resetsAt>` or `usage-warn until <resetsAt>` block reason means the governor is holding future
