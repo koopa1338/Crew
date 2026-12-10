@@ -66,7 +66,7 @@ run at any time.
 
 ## Commands
 
-Twelve entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
+Fourteen entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
 command's handler can only return text and cannot start a turn, so a pass that needs the model is a
 skill. `/crew-status`, `/crew-boards`, `/crew-usage`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-adopt`, `/crew-unstuck`, `/crew-safety`, `/crew-proof`,
 `/crew-lineup`, `/crew-take` and `/crew-done` are plugin commands, deterministic and free of any model call: the option is in the command
