@@ -56,7 +56,7 @@ def load_plugin():
     return mod
 
 
-PAID_ROWS = {"anthropic": True}     # the role profile's own paid model is always on Jev's menu
+PAID_ROWS = {"opencode-go": True}     # the role profile's own paid model is always on Jev's menu
 
 
 def profile_default_model(profile=None):

@@ -223,7 +223,7 @@ class Build(LineupCase):
         self.assertIn("{prefix}coordinator", conf)
         fixer = open(os.path.join(out, "templates", "profiles", "fixer", "settings.conf")).read()
         self.assertIn("crew.role = fixer\n", fixer)
-        self.assertIn("model.default = claude-opus-5-5\n", fixer)  # template default kept
+        self.assertIn("model.default = muse-ember-1.1-free\n", fixer)  # template default kept
         skill = open(os.path.join(out, "skills", "crew-role-auditor", "SKILL.md")).read()
         self.assertTrue(skill.startswith("---\nname: crew-role-auditor\n"))
         self.assertIn("# Crew auditor pass", skill)
@@ -465,6 +465,31 @@ class Fetch(LineupCase):
                 self.assertFalse(os.path.exists(os.path.join(self.crew, "lineups", "risky.json")))
         crew_lineup.commit_pending("risky", allow=("llm.example", "other"))
         self.assertTrue(os.path.exists(os.path.join(self.crew, "lineups", "risky.json")))
+
+    def test_a_url_lineup_needs_no_confirmation_and_preview_shows_the_fallback_chain(self):
+        base = "https://lineups.example/"
+        self.remote({base + "plain.json": json.dumps({"inherit": {"env": "owner"}, "roles": [role()]}).encode()})
+        _name, text = crew_lineup.fetch(base + "plain.json")
+        self.assertNotIn("--allow", text)
+        self.assertIn("fallback:", text)
+        crew_lineup.commit_pending("plain")
+        self.assertTrue(os.path.exists(os.path.join(self.crew, "lineups", "plain.json")))
+
+    def test_preview_shows_the_template_fallback_chain(self):
+        with mock.patch.object(crew_lineup, "_live_model_ids", return_value=None):
+            text = crew_lineup.preview(self.lineup([role()]))
+        self.assertIn("fallback: opencode-go:deepseek-v4.1-flash, opencode-go:subq-savant-1.4-free", text)
+
+    def test_preview_reports_a_model_missing_from_the_live_list(self):
+        with mock.patch.object(crew_lineup, "_live_model_ids",
+                               return_value={"deepseek-v4.1-flash", "subq-savant-1.4-free"}):
+            text = crew_lineup.preview(self.lineup([role(model="no-such-model-1")], name="unknownmodel"))
+        self.assertIn("WARNING not on opencode-go: no-such-model-1", text)
+
+    def test_preview_fails_open_when_the_live_list_is_offline(self):
+        with mock.patch.object(crew_lineup, "_live_model_ids", return_value=None):
+            text = crew_lineup.preview(self.lineup([role(model="no-such-model-1")], name="offlinemodel"))
+        self.assertNotIn("WARNING", text)
 
     def test_a_url_lineup_with_owner_sources_and_no_base_url_needs_nothing(self):
         base = "https://lineups.example/"

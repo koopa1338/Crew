@@ -747,6 +747,74 @@ def list_lineups():
     return out
 
 
+def _template_fallbacks(role):
+    """The shipped template's fallback providers as [(provider, model)] for a role.
+
+    A lineup role has no template of its own: its settings are generated from the worker template
+    (see _settings), so worker is the fallback source. The package is crew_lineup's own tree
+    (HERE_PKG) first - a profile's plugin copy has no configs source_dir that may point at an
+    older checkout."""
+    name = role if role in ("coordinator", "worker", "content", "verifier") else "worker"
+    for root in (HERE_PKG, package_dir() if _is_package(HERE_PKG) is False else HERE_PKG):
+        try:
+            text = open(os.path.join(root, "templates", "profiles", name,
+                                     "settings.conf"), encoding="utf-8").read()
+            break
+        except OSError:
+            text = ""
+    else:
+        text = ""
+    if not text:
+        try:
+            text = open(os.path.join(package_dir(), "templates", "profiles", name,
+                                     "settings.conf"), encoding="utf-8").read()
+        except OSError:
+            return []
+    m = re.search(r"fallback_providers\s*=\s*(\[.*\])", text)
+    if not m:
+        return []
+    try:
+        items = json.loads(m.group(1))
+    except ValueError:
+        return []
+    out = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and item.get("model"):
+            out.append((str(item.get("provider") or ""), str(item["model"])))
+    return out
+
+
+def _fallback_chain(role_name):
+    """["provider:model", ...] the shipped role template carries (worker templates for lineup roles)."""
+    return ["%s:%s" % (p, m) for p, m in _template_fallbacks(role_name)]
+
+
+def _live_model_ids():
+    """Live opencode-go model ids from the provider's model list, or None (offline/fail open)."""
+    req = urllib.request.Request("https://opencode.ai/inference/go/v1/models",
+                                 headers={"User-Agent": "crew-lineup"})
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+            data = json.loads(resp.read(256 * 1024).decode("utf-8"))
+    except Exception:                                                    # noqa: BLE001 - fail open
+        return None
+    ids = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(ids, list):
+        return None
+    return {str(x.get("id") or "").strip() for x in ids
+            if isinstance(x, dict) and str(x.get("id") or "").strip()}
+
+
+def _unknown_models(role):
+    """A warning suffix naming the role's models absent from the live opencode-go list ('' when live)."""
+    live = _live_model_ids()
+    if live is None:
+        return ""
+    names = [role.get("model")] + [m for _p, m in _template_fallbacks(role.get("name"))]
+    missing = [n for n in names if n and n not in live]
+    return " | WARNING not on opencode-go: %s" % ", ".join(dict.fromkeys(missing)) if missing else ""
+
+
 def _preview(lu):
     lines = ["Lineup %s%s" % (lu["name"], (": " + lu["description"]) if lu["description"] else ""),
              "Source: %s" % lu.get("source", ""),
@@ -757,9 +825,11 @@ def _preview(lu):
                       r["task_class"], ",".join(r["tools"]), r["budget_tokens"],
                       (" | max_turns %d" % r["max_turns"]) if r.get("max_turns") else ""),
                   # Where the role's prompts (and, with inherit.env, the credentials it holds) go: always shown.
-                  "model: %s | provider: %s | base_url: %s" % (
+                  "model: %s | provider: %s | base_url: %s | fallback: %s%s" % (
                       r.get("model") or "(template default)", r.get("provider") or "(template default)",
-                      r.get("base_url") or "(none: the provider's own endpoint)"),
+                      r.get("base_url") or "(none: the provider's own endpoint)",
+                      ", ".join(_fallback_chain(r["name"])),
+                      _unknown_models(r)),
                   "artifact: %s" % r["artifact"], "proof: %s" % r["proof"]]
         if r["skills_extra"]:
             lines.append("skills_extra: %s" % ", ".join(r["skills_extra"]))

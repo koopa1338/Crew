@@ -528,8 +528,9 @@ def crew_quota_reroute(status_code=None, error=None, model=None, provider=None, 
     card = os.environ.get("HERMES_KANBAN_TASK")
     if not card or not _crew_role():
         return None
-    low = ("%s %s" % (status_code or "", error or "")).lower()
-    if not ("429" in low or "rate limit" in low or "rate_limit" in low or "quota" in low):
+    low = (" %s " % ("%s %s" % (status_code or "", error or "")).lower())
+    if not (" 429 " in low or " rate limit" in low or " rate_limit" in low or " quota" in low
+            or " usage limit" in low or " go usage limit" in low or " gousagelimiterror" in low.replace(" ", "")):
         return None
     key = (card, str(os.environ.get("HERMES_KANBAN_RUN_ID") or ""), str(model or ""))
     if key in _WALLS_SEEN:
@@ -539,7 +540,8 @@ def crew_quota_reroute(status_code=None, error=None, model=None, provider=None, 
     if tool is None or not hasattr(tool, "reroute_after_wall"):
         return None
     try:
-        res = tool.reroute_after_wall(card, model=model, provider=provider)
+        res = tool.reroute_after_wall(card, model=model, provider=provider,
+                                      reason="usage limit reached" if "usage limit" in low else "quota wall")
     except Exception as exc:  # noqa: BLE001 - never break the worker's own error path
         _log_quota_failure(card, exc)
         return None

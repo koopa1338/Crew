@@ -290,6 +290,102 @@ def role_profile(role):
     return name if profile_exists(name) else current_profile()
 
 
+def allowance_pools():
+    """The `allowance_pool` data of roles.json: {provider: {pool: [models], "_default": pool}}.
+
+    Models sharing one allowance are one pool; a provider with no entry here has no pool mapping and
+    every model of it is simply unknown to the pool logic (the old behaviour everywhere)."""
+    pools = roles_defaults().get("allowance_pool")
+    return pools if isinstance(pools, dict) else {}
+
+
+def allowance_pool(provider, model):
+    """The allowance pool of one provider/model pair, or None when no mapping covers it.
+
+    A model listed under a pool wins; an unlisted model of a mapped provider falls to that provider's
+    `_default` pool (the shipped opencode-go data lists only the free models and defaults the rest to
+    the one paid `go` pool). A leading "<provider>/" on the model id is dropped."""
+    prov = str(provider or "").strip()
+    mod = str(model or "").strip()
+    if not prov or not mod:
+        return None
+    pools = allowance_pools()
+    mapping = pools.get(prov) or pools.get(prov.lower())
+    if not isinstance(mapping, dict):
+        return None
+    if mod.lower().startswith((prov + "/").lower()):
+        mod = mod[len(prov) + 1:]
+    for pool, models in mapping.items():
+        if pool == "_default" or not isinstance(models, list):
+            continue
+        if any(mod.lower() == str(m).strip().lower() for m in models):
+            return pool
+    default = mapping.get("_default")
+    return default if isinstance(default, str) and default.strip() else None
+
+
+def profile_model(profile=None):
+    """(provider, model) the profile itself runs, read from its config.yaml `model:` block only.
+
+    (None, None) when the file or the block is unreadable. No credential section is ever read.
+    Today's config.yaml from the Hermes writer nests the values as flow mappings
+    (`model: {default: ..., provider: ...}`), and a quoted scalar may carry a trailing comment; both
+    forms are read, with the comment split only outside quotes."""
+    path = os.path.join(profile_home(profile or current_profile()), "config.yaml")
+    prov = model = None
+    block = False
+    try:
+        fh = open(path, encoding="utf-8")
+    except OSError:
+        return None, None
+
+    def scalar(v):
+        v = v.strip()
+        if v[:1] in ("'", '"'):
+            quote = v[0]
+            end = v.find(quote, 1)
+            v = v[1:end] if end > 0 else v[1:]
+        elif "#" in v:
+            v = v.split("#", 1)[0].strip()
+        return v.strip().strip("'\"")
+
+    with fh:
+        for line in fh:
+            if line.startswith("model:"):
+                rest = line[len("model:"):].strip()
+                if rest.startswith("{"):
+                    for part in rest.strip("{}").split(","):
+                        k, _, v = part.partition(":")
+                        if k.strip() == "provider":
+                            prov = scalar(v) or None
+                        elif k.strip() == "default":
+                            model = scalar(v) or None
+                    return prov, model
+                block = True
+                continue
+            if block:
+                if line[:1] not in (" ", "\t"):
+                    break
+                k, _, v = line.strip().partition(":")
+                if k == "provider":
+                    prov = scalar(v) or None
+                elif k == "default":
+                    model = scalar(v) or None
+    return prov, model
+
+
+def card_pool(assignee, provider, model):
+    """The allowance pool a card's effective model runs in: its own pin when it carries one, else the
+    assignee profile's default model. None when no pool mapping covers the effective model."""
+    pool = allowance_pool(provider, model)
+    if pool is None and model and not provider and assignee:
+        pool = allowance_pool(profile_model(assignee)[0], model)
+    if pool is None and not model and assignee:
+        prov, mod = profile_model(assignee)
+        pool = allowance_pool(prov, mod)
+    return pool
+
+
 def roles_defaults():
     for path in (os.path.join(hermes_home(), "roles", "crew", "roles.json"),
                  os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "roles", "roles.json")):
@@ -1323,6 +1419,15 @@ def reroute_after_wall(card_id, model=None, provider=None, reason="quota wall",
     _append_card_event(card_id, "quota_wall",
                        {"model": spent_model, "provider": spent_prov, "reason": reason[:200],
                         "wall_number": stalls, "run": kanban_run_id()})
+    spent_pool = card_pool(assignee, spent_prov or cur_prov, spent_model or cur_model)
+    usage_wall = bool(spent_pool) and spent_pool != "free" and (
+        "usage limit" in (reason or "").lower() or "go usage limit" in (reason or "").lower()
+        or "go usage limit" in str(model or "").lower() or "go usage limit" in str(reason or "").lower())
+    if not usage_wall and spent_pool and spent_pool != "free" and reason == "quota wall":
+        # The hook's default reason must not hide a paid wall: a 429/quota error on a paid-pool model
+        # is the shared-allowance wall until proven otherwise. Explicit non-wall reasons (auth,
+        # context, ...) keep the old cross-model reroute.
+        usage_wall = True
     answer = None
     if force_pick:
         pick = force_pick
@@ -1333,6 +1438,13 @@ def reroute_after_wall(card_id, model=None, provider=None, reason="quota wall",
     floor_holds_none = bool(answer) and answer.get("label") == "parent"
     same = (not pick) or (pick.get("model") == cur_model and pick.get("provider") == cur_prov) \
         or (spent_model and pick.get("model") == spent_model)
+    pool_rejected = False
+    if pick and not same and usage_wall:
+        pick_pool = card_pool(assignee, pick.get("provider"), pick.get("model"))
+        if pick_pool == spent_pool:
+            pick = None
+            same = True
+            pool_rejected = True
     if pick and not same:
         apply_route(card_id, pick)
         # the hold on this card was for the dead model: with a fresh pin it must not stand
@@ -1344,7 +1456,7 @@ def reroute_after_wall(card_id, model=None, provider=None, reason="quota wall",
                             "why": "quota wall on %s/%s; %s" % (spent_prov, spent_model,
                                                                 pick.get("why") or "")[:300]})
         return {"action": "rerouted", "to": pick, "wall_number": stalls}
-    if floor_holds_none and cur_model:
+    if floor_holds_none and cur_model and not pool_rejected:
         why = ("quota wall on %s/%s and no live model clears the agent floor (%s): the pin is cleared, the "
                "role profile's own model runs" % (spent_prov or "?", spent_model or "?",
                                                   (answer.get("why") or "")[:160]))
@@ -1359,9 +1471,15 @@ def reroute_after_wall(card_id, model=None, provider=None, reason="quota wall",
         return {"action": "error", "why": "set-model failed: %s" % (r.stderr or r.stdout or "").strip()[-200:],
                 "rc": r.returncode, "wall_number": stalls}
     if stalls >= max_walls:
-        why = ("the worker model %s/%s hit its quota wall %d time(s) and the router has no other "
-               "model for this card - it is stopped here instead of spinning"
-               % (spent_prov or "?", spent_model or "?", stalls))
+        if usage_wall:
+            why = (("the worker model %s/%s hit its usage wall in allowance pool %s, and no free-pool "
+                    "model is allowed for this card - it is stopped here until the allowance resets "
+                    "instead of spinning on a paid sibling" % (spent_prov or "?", spent_model or "?", spent_pool))
+                   + ("; " + str(reason)[:160] if reason and reason != "quota wall" else ""))
+        else:
+            why = ("the worker model %s/%s hit its quota wall %d time(s) and the router has no other "
+                   "model for this card - it is stopped here instead of spinning"
+                   % (spent_prov or "?", spent_model or "?", stalls))
         r = _kanban(["block", card_id, "--kind", "transient", why[:400]])
         return {"action": "blocked", "why": why, "rc": r.returncode, "wall_number": stalls}
     return {"action": "counted", "wall_number": stalls,

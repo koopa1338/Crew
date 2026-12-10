@@ -341,12 +341,27 @@ def _board_db(board):
         return None
 
 
+def pool_parks(level, pool):
+    """Whether a usage level parks a card whose effective model sits in allowance `pool`.
+
+    A card on a known free pool runs on an exhausted paid allowance, so it is never parked. A card
+    on a known paid pool is parked at WARN and HOLD. An unknown pool is fail-safe: parked only at
+    HOLD, never at WARN."""
+    if pool == "free":
+        return False
+    if pool:
+        return level in ("WARN", "HOLD")
+    return level == "HOLD"
+
+
 def _ready_cards(db):
     try:
         conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
         try:
-            return [{"id": row[0], "priority": row[1] or 0} for row in conn.execute(
-                "select id, priority from tasks where status = 'ready' order by priority desc, created_at")]
+            return [{"id": row[0], "priority": row[1] or 0, "assignee": row[2] or "",
+                     "model": row[3] or "", "provider": row[4] or ""} for row in conn.execute(
+                "select id, priority, assignee, model_override, provider_override from tasks "
+                "where status = 'ready' order by priority desc, created_at")]
         finally:
             conn.close()
     except (sqlite3.Error, OSError):
@@ -370,6 +385,9 @@ def park_ready(db, board, snapshot, mark, warn_priority=None):
     actions = []
     for card in _ready_cards(db):
         if warn_priority is not None and card["priority"] > warn_priority:
+            continue
+        pool = crew_card.card_pool(card["assignee"], card["provider"], card["model"])
+        if not pool_parks(snapshot.get("level", ""), pool):
             continue
         reason = _reason(mark, snapshot)
         with crew_stop.on_db(db):

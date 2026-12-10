@@ -195,6 +195,15 @@ Release happens only while that governor reason is still the newest lifecycle ev
 explicit User-Agent are settings (`crew.usage_*`, or a `usage_governor` mapping in roles.json); the credential
 itself remains in Hermes' pool. Set `crew.usage_governor: off` to disable it and release governor-held cards.
 
+The governor is pool-aware. `allowance_pool` in roles.json maps a provider's models to shared-allowance
+pools (for `opencode-go`, every paid model is the `go` pool and `muse-ember-1.1-free` / `subq-savant-1.4-free`
+are the `free` pool). A card is parked only when its effective model (the card's own model pin, else its
+assignee profile's default model) sits in a paid pool at WARN or HOLD; a card on the `free` pool is never
+parked, and a card whose pool is unknown is parked only at HOLD. The same pools drive the quota reroute: a
+paid usage wall never re-pins to another paid sibling of the spent pool, it re-pins to a free-pool model
+when the role allows it, else the card blocks `transient` until the allowance resets. Providers without a
+pool mapping keep the previous behaviour.
+
 ## Boards
 
 The board a crew command acts on is the first of: a pinned `HERMES_KANBAN_DB` / `KANBAN_DB`; an explicit

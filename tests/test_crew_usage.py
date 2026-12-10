@@ -65,6 +65,56 @@ class SettingsCase(unittest.TestCase):
         crew_usage._MONITOR = None
 
 
+GO_POOLS = {"allowance_pool": {"opencode-go": {"_default": "go", "free": ["muse-ember-1.1-free",
+                                                                      "subq-savant-1.4-free"]}}}
+
+
+class PoolGovernorTests(SettingsCase):
+    """The governor parks by the card's effective allowance pool, not by level alone."""
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (mock.patch.object(crew_card, "roles_defaults", return_value=dict(GO_POOLS)),):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.home = tempfile.mkdtemp(prefix="crew-pool-home-", dir=_TMP)
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self._env = dict(os.environ)
+        os.environ["HERMES_HOME"] = self.home
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.clear()
+        os.environ.update(self._env)
+
+    def _profile(self, name, model):
+        d = os.path.join(self.home, "profiles", name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("model: {default: %s, provider: opencode-go}\n" % model)
+        return d
+
+    def test_pool_parks_matrix(self):
+        self.assertFalse(crew_usage.pool_parks("HOLD", "free"), "free pool runs on a spent allowance")
+        self.assertFalse(crew_usage.pool_parks("WARN", "free"))
+        self.assertTrue(crew_usage.pool_parks("WARN", "go"))
+        self.assertTrue(crew_usage.pool_parks("HOLD", "go"))
+        self.assertFalse(crew_usage.pool_parks("WARN", None), "unknown pool: fail safe at HOLD only")
+        self.assertTrue(crew_usage.pool_parks("HOLD", None))
+        self.assertFalse(crew_usage.pool_parks("OK", "go"))
+
+    def test_card_pool_resolves_pin_then_profile_default(self):
+        self._profile("free-prof", "muse-ember-1.1-free")
+        self._profile("paid-prof", "deepseek-v4.1-flash")
+        self.assertEqual("free", crew_card.card_pool("free-prof", "", ""))
+        self.assertEqual("go", crew_card.card_pool("paid-prof", "", ""))
+        self.assertEqual("free", crew_card.card_pool("paid-prof", "opencode-go", "subq-savant-1.4-free"),
+                         "the card's own pin wins over the profile default")
+        self.assertEqual("go", crew_card.card_pool("free-prof", "opencode-go", "glm-5.3"))
+        self.assertIsNone(crew_card.card_pool("free-prof", "gemini", "gemini-3.6-flash"))
+        self.assertIsNone(crew_card.card_pool("no-such-profile", "", ""))
+
+
 class LevelTests(SettingsCase):
     def test_rolling_and_weekly_boundaries(self):
         later = iso(NOW + 7200)
@@ -246,6 +296,9 @@ class MonitorTests(SettingsCase):
 class GovernorTests(SettingsCase):
     def setUp(self):
         super().setUp()
+        for patcher in (mock.patch.object(crew_card, "roles_defaults", return_value=dict(GO_POOLS)),):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.dir = tempfile.mkdtemp(dir=_TMP)
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.kb, self.conn, self.db = K.open_board(self.dir)
@@ -304,6 +357,17 @@ class GovernorTests(SettingsCase):
             word, out = crew_stop.park_card(cid, False)
         self.assertEqual("block", word, out)
 
+    def pin(self, cid, model, provider):
+        self.conn.execute("update tasks set model_override = ?, provider_override = ? where id = ?",
+                          (model, provider, cid))
+        self.conn.commit()
+
+    def profile_model(self, name, model):
+        d = os.path.join(_TMP, "home", "profiles", name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("model: {default: %s, provider: opencode-go}\n" % model)
+
     def test_hold_parks_only_ready_cards_and_ok_releases_only_governor_cards(self):
         high = self.add(10)
         low = self.add(0)
@@ -341,6 +405,9 @@ class GovernorTests(SettingsCase):
     def test_warn_holds_low_priority_and_hold_clears_high_priority_first(self):
         low = self.add(0)
         high = self.add(10)
+        # WARN parks only a known paid pool: pin both cards paid so the priority rule is what decides.
+        self.pin(low, "deepseek-v4.1-flash", "opencode-go")
+        self.pin(high, "deepseek-v4.1-flash", "opencode-go")
         mon = self.meter_monitor(rolling=70)
         crew_usage.govern(monitor=mon, now=NOW)
         self.assertEqual("blocked", self.status(low))
@@ -367,6 +434,34 @@ class GovernorTests(SettingsCase):
         self.assertEqual("blocked", self.status(card))
         crew_usage.govern(monitor=mon, now=RESET_EPOCH + 1)
         self.assertEqual("ready", self.status(card))
+
+    def test_hold_never_parks_a_free_pinned_card_but_parks_a_paid_one(self):
+        free = self.add(0)
+        self.pin(free, "muse-ember-1.1-free", "opencode-go")
+        paid = self.add(0)
+        self.pin(paid, "deepseek-v4.1-flash", "opencode-go")
+        crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
+        self.assertEqual("ready", self.status(free), "a free-pool card runs on a spent allowance")
+        self.assertEqual("blocked", self.status(paid))
+
+    def test_pool_resolution_falls_back_to_the_assignee_profile_model(self):
+        self.profile_model("free-prof", "muse-ember-1.1-free")
+        self.profile_model("paid-prof", "deepseek-v4.1-flash")
+        free = K.add_card(self.conn, "ready", assignee="free-prof")
+        paid = K.add_card(self.conn, "ready", assignee="paid-prof")
+        crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
+        self.assertEqual("ready", self.status(free))
+        self.assertEqual("blocked", self.status(paid))
+
+    def test_unknown_pool_parks_at_hold_only(self):
+        card = self.add(0)
+        self.pin(card, "mystery-1", "mystery-provider")
+        mon = self.meter_monitor(rolling=70)
+        crew_usage.govern(monitor=mon, now=NOW)
+        self.assertEqual("ready", self.status(card), "an unknown pool is not parked at WARN")
+        mon.state["rolling"] = 95
+        crew_usage.govern(monitor=mon, now=NOW)
+        self.assertEqual("blocked", self.status(card), "an unknown pool is fail-safe at HOLD")
 
     def test_off_switch_makes_no_meter_call_and_releases_only_governor_cards(self):
         card = self.add(0)

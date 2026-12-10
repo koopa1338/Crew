@@ -70,5 +70,11 @@
   "max_window_failures": 8,
   "failure_window_calls": 25,
   "prompt_budget_tokens": 40000,
+  "allowance_pool": {
+    "opencode-go": {
+      "_default": "go",
+      "free": ["muse-ember-1.1-free", "subq-savant-1.4-free"]
+    }
+  },
   "budget_note": "Every worker call carries the role prompt and tool list; install.py --check measures that first call per role from the newest kanban sessions and fails above prompt_budget_tokens. A card that hits its budget stops on 'Needs you: budget exhausted'; the writer does the work, it does not re-derive the design."
 }

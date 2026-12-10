@@ -221,5 +221,101 @@ class HealTests(FloorCase):
             self.assertIn(text, got["action"], out)
 
 
+POOLS = {"allowance_pool": {"opencode-go": {"_default": "go", "free": ["muse-ember-1.1-free",
+                                                                     "subq-savant-1.4-free"]}}}
+PAID_PICK = {"label": "opencode-go:glm-5.3", "provider": "opencode-go", "model": "glm-5.3",
+             "decider": "jev", "task_class": "code", "why": "Jev gate picked glm-5.3",
+             "floor": FLOOR, "menu_size": 2}
+FREE_PICK = {"label": "opencode-go:muse-ember-1.1-free", "provider": "opencode-go",
+             "model": "muse-ember-1.1-free", "decider": "jev", "task_class": "code",
+             "why": "Jev gate picked muse-ember-1.1-free", "floor": FLOOR, "menu_size": 2}
+GO_ANSWER = {"label": "opencode-go:glm-5.3", "provider": "opencode-go", "model": "glm-5.3",
+             "decider": "jev", "task_class": "code", "why": "Jev gate picked glm-5.3",
+             "floor": FLOOR, "menu_size": 2}
+
+
+class PoolPickTests(FloorCase):
+    """The allowance pools from roles.json (a paid sibling is the same spent allowance)."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(crew_card, "roles_defaults", return_value=dict(POOLS))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        profdir = os.path.join(self.home, "profiles", "crew-worker")
+        os.makedirs(profdir, exist_ok=True)
+        with open(os.path.join(profdir, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("model: {default: deepseek-v4.1-flash, provider: opencode-go}\n")
+
+    def test_allowance_pool_reads_the_data(self):
+        self.assertEqual("free", crew_card.allowance_pool("opencode-go", "muse-ember-1.1-free"))
+        self.assertEqual("free", crew_card.allowance_pool("opencode-go", "opencode-go/subq-savant-1.4-free"))
+        self.assertEqual("go", crew_card.allowance_pool("opencode-go", "deepseek-v4.1-flash"))
+        self.assertEqual("go", crew_card.allowance_pool("opencode-go", "glm-5.3"))
+        self.assertIsNone(crew_card.allowance_pool("gemini", "gemini-3.6-flash"))
+        self.assertIsNone(crew_card.allowance_pool("opencode-go", ""))
+
+    def test_card_pool_falls_back_to_the_profile_default(self):
+        self.assertEqual("go", crew_card.card_pool("crew-worker", "", ""))
+        self.assertEqual("free", crew_card.card_pool("crew-worker", "opencode-go", "muse-ember-1.1-free"))
+        self.assertIsNone(crew_card.card_pool("crew-worker", "gemini", "gemini-3.6-flash"))
+
+    def usage_wall(self, **kw):
+        with mock.patch.object(crew_card, "_kanban", self.cli_stub), \
+                mock.patch.object(crew_card, "route_answer", self.answer_stub):
+            return crew_card.reroute_after_wall(CARD, model="deepseek-v4.1-flash", provider="opencode-go", **kw)
+
+    def test_a_usage_wall_never_repins_to_a_paid_sibling(self):
+        self.seed(model="deepseek-v4.1-flash", provider="opencode-go")
+        self.answers = [PAID_PICK]
+        got = self.usage_wall(reason="GoUsageLimitError: usage limit reached")
+        self.assertEqual("counted", got["action"])
+        self.assertEqual(("deepseek-v4.1-flash", "opencode-go"), self.row()[:2],
+                         "the pin is untouched: a paid sibling shares the spent allowance")
+        self.assertEqual([], self.events("reroute"))
+
+    def test_a_usage_wall_repins_to_a_free_pool_model(self):
+        self.seed(model="deepseek-v4.1-flash", provider="opencode-go")
+        self.answers = [FREE_PICK]
+        got = self.usage_wall(reason="GoUsageLimitError: usage limit reached")
+        self.assertEqual("rerouted", got["action"])
+        self.assertEqual(("muse-ember-1.1-free", "opencode-go"), self.row()[:2])
+
+    def test_a_usage_wall_with_no_free_model_blocks_transient_at_the_second_wall(self):
+        self.seed(model="deepseek-v4.1-flash", provider="opencode-go")
+        self.answers = [PAID_PICK, PAID_PICK]
+        first = self.usage_wall(reason="GoUsageLimitError: usage limit reached")
+        self.assertEqual("counted", first["action"])
+        second = self.usage_wall(reason="GoUsageLimitError: usage limit reached")
+        self.assertEqual("blocked", second["action"])
+        self.assertIn("usage wall", second["why"])
+        self.assertIn("pool go", second["why"])
+        self.assertEqual([["block", CARD, "--kind", "transient", second["why"][:400]]], self.cli)
+
+    def test_a_plain_quota_wall_on_a_paid_model_is_a_usage_wall(self):
+        self.seed(model="deepseek-v4.1-flash", provider="opencode-go")
+        self.answers = [PAID_PICK]
+        got = self.usage_wall()
+        self.assertEqual("counted", got["action"], "the hook's default reason is a usage wall too")
+        self.assertFalse(any(a[0] == "set-model" for a in self.cli))
+
+    def test_a_non_usage_wall_reason_still_reroutes_across_paid_models(self):
+        self.seed(model="deepseek-v4.1-flash", provider="opencode-go")
+        self.answers = [PAID_PICK]
+        got = self.usage_wall(reason="auth: credential rejected")
+        self.assertEqual("rerouted", got["action"])
+        self.assertEqual(("glm-5.3", "opencode-go"), self.row()[:2])
+
+    def test_a_provider_without_a_pool_mapping_keeps_the_old_behaviour(self):
+        self.seed(model="gemini-flash-lite-latest", provider="gemini")
+        self.answers = [GO_ANSWER]
+        with mock.patch.object(crew_card, "_kanban", self.cli_stub), \
+                mock.patch.object(crew_card, "route_answer", self.answer_stub):
+            got = crew_card.reroute_after_wall(CARD, model="gemini-flash-lite-latest", provider="gemini",
+                                               reason="GoUsageLimitError: usage limit reached")
+        self.assertEqual("rerouted", got["action"])
+        self.assertEqual(("glm-5.3", "opencode-go"), self.row()[:2])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import module_env  # noqa: E402  - import-time env pins, undone when the module ends (issue #15)
@@ -194,6 +195,20 @@ class SettingsTests(unittest.TestCase):
                     if name != "crew":      # the plugin's own toolset (scripts/crew_tools.py)
                         self.assertIn(name, known, "%s lists %s, not a kernel toolset" % (role, name))
         self.assertGreaterEqual(seen, 4, "coordinator, worker, content and verifier each list their toolsets")
+
+    def test_every_shipped_template_runs_free_primary_on_opencode_go(self):
+        want_fallbacks = [{"provider": "opencode-go", "model": "deepseek-v4.1-flash"},
+                          {"provider": "opencode-go", "model": "subq-savant-1.4-free"}]
+        empty = tempfile.mkdtemp(prefix="crew-slim-no-overrides-")
+        self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
+        with mock.patch.dict(os.environ, {"CREW_TEMPLATE_OVERRIDES": empty}):
+            for role in CI.ROLE_ORDER:
+                conf = REPO / "templates" / "profiles" / role / "settings.conf"
+                entries = dict(CI._conf_entries(str(conf)))
+                self.assertEqual("opencode-go", entries.get("model.provider"), role)
+                self.assertEqual("muse-ember-1.1-free", entries.get("model.default"), role)
+                self.assertNotIn("model.base_url", entries, role)
+                self.assertEqual(want_fallbacks, json.loads(entries.get("fallback_providers", "[]")), role)
 
     def test_the_toolset_list_round_trips_through_hermes_config(self):
         cfg, saved = FakeConfig(), CI.h
