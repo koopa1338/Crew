@@ -79,10 +79,10 @@ def seed(conn, card_id, status, priority):
     conn.execute("delete from task_events where task_id = ?", (card_id,))
     conn.execute("delete from task_comments where task_id = ?", (card_id,))
     conn.execute("delete from tasks where id = ?", (card_id,))
-    conn.execute("insert into tasks (id, title, body, status, assignee, priority, created_at, created_by) "
-                 "values (?,?,?,?,?,?,?,?)",
+    conn.execute("insert into tasks (id, title, body, status, assignee, priority, created_at, created_by, "
+                 "model_override, provider_override) values (?,?,?,?,?,?,?,?,?,?)",
                  (card_id, "PROBE usage governor", BODY, status, crew_card.FIXTURE_ASSIGNEE, priority,
-                  int(time.time()), "crew-usage-proof"))
+                  int(time.time()), "crew-usage-proof", "deepseek-v4.1-flash", "opencode-go"))
     conn.commit()
 
 

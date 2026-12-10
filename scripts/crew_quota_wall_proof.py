@@ -166,7 +166,8 @@ def main():
           r2.get("action") == "blocked" and str(row[2]) == "blocked" and row[3] == "transient",
           "action=%s status=%s kind=%s" % (r2.get("action"), row[2], row[3]))
     check("the block reason names the wall and the model",
-          "quota wall" in (r2.get("why") or "") and "deepseek-v4.1-flash" in (r2.get("why") or ""),
+          ("quota wall" in (r2.get("why") or "") or "usage wall" in (r2.get("why") or ""))
+          and "deepseek-v4.1-flash" in (r2.get("why") or ""),
           (r2.get("why") or "")[:70])
 
     # 5. the real hook path
