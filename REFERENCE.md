@@ -66,11 +66,11 @@ run at any time.
 
 ## Commands
 
-Eleven entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
+Twelve entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
 command's handler can only return text and cannot start a turn, so a pass that needs the model is a
-skill. `/crew-status`, `/crew-boards`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
+skill. `/crew-status`, `/crew-boards`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-adopt`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
 `/crew-lineup` are plugin commands, deterministic and free of any model call: the option is in the command
-name, so `/help` and the platform command menus list exactly these eleven.
+name, so `/help` and the platform command menus list exactly these twelve.
 Everything else the owner once typed is gone: the coordinator loop heals, retries and asks, and the install
 and role checks are `python3 install.py --check [--profile NAME]` (`hermes plugins doctor crew` only validates
 that the plugin loads and registers; it reports nothing about roles, crons or profile drift).
@@ -103,6 +103,23 @@ that the plugin loads and registers; it reports nothing about roles, crons or pr
                            unblock`, never raw SQL). `all` resumes every card `/crew-stop` parked and only those: cards
                            waiting on a decision of yours (a question, triage) print as `needs you`, other blocks as
                            `not touched`. `--dry-run` only reports. `crew_card.py resume ...` is the same
+- `/crew-adopt <card id | --board SLUG --all-plain [--status todo,blocked,ready]> [role=R] [artifact=X] [for=Y] [done-when=Z] [proof-cmd=C] [lands=P] [supersede] [apply] [yes]`
+                           turn plain cards (free-text body, assignee coder/scout/reviewer) into crew cards IN PLACE.
+                           Without `apply` it prints the plan and a body diff and changes nothing: GOAL (the title), Lands at
+                           (the card's workspace, else its project's primary folder, else the board's default workdir), Role
+                           (coder -> worker, else the default writer), budget, coordinator, verify mode, the original body
+                           kept under `Intake notes`, and the gaps only the owner can fill (Artifact, For, Done when, proof
+                           command). The proof command is only ever taken from `proof-cmd=`; without it the card goes through
+                           and the verifier asks the owner. Refused: a running or claimed card, done or archived, an
+                           already-crew body, a proof's probe card. `apply` (owner only: refused inside any card's run)
+                           needs every gap but the proof command filled and does `hermes kanban edit --body`, `assign
+                           crew-<role>`, the origin snapshot (units, route, proof command), drops the kernel notify
+                           subscription, comments `adopted into crew` and lifts a blocked/triage hold. An in-place card
+                           keeps its id, links and worktree but gets no role skill and no 60m runtime cap (the kernel has
+                           no setter); `supersede` opens a new crew card on the same board instead and archives the old
+                           one, each commented with the other's id. `--all-plain` plans every eligible plain card; its
+                           `apply` also needs `yes`. `crew_card.py adopt --card ID [--board B] [--role R --artifact X --for Y
+                           --done-when Z --proof-cmd C] [--apply] [--supersede] [--json]` is the same
 - `/crew-graph <card id|latest> [--watch N | --html [NAME]]`  one card's flow graph (layered box
                            nodes); `--watch N` renders two frames N seconds apart, `--html [NAME]` writes
                            the self-contained HTML (a bare file name, under the profile's `cache/scratch/`) plus its JSON and prints the absolute paths

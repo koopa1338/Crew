@@ -21,6 +21,7 @@ command the verifier can run and a token budget.
 """
 import argparse
 import contextlib
+import difflib
 import glob
 import json
 import os
@@ -1045,6 +1046,8 @@ def render_body(c):
             "$HERMES_HOME/crew/verdicts/<card>.jsonl, verdict PASS). A verdict with no verdict file "
             "does not count.",
         ]
+    if str(c.get("intake_notes") or "").strip():
+        lines += ["", ADOPT_NOTES_HEAD, str(c["intake_notes"]).strip()]
     return "\n".join(lines) + "\n"
 
 
@@ -2956,6 +2959,279 @@ def resume_text(target=None, board=None, dry_run=False):
     return "\n".join(lines)
 
 
+ADOPT_ROLE_MAP = {"coder": "worker", "reviewer": "verifier", "scout": "content", "writer": "content"}
+ADOPT_STATUSES = ("todo", "blocked", "ready")
+ADOPT_NOTES_HEAD = "Intake notes (the card's original body, kept as written):"
+ADOPT_FIELDS = ("role", "artifact", "audience", "done_when", "proof_cmd", "lands")
+
+
+def owner_only_refusal(what):
+    """The refusal text when this process is a card's run (a worker or the coordinator's turn), else ''. What
+    `what` changes is the owner's to change: a model never rewrites a card's contract."""
+    if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("CREW_COORDINATOR_TURN"):
+        return "%s is the owner's call, not something to do from inside a card's run" % what
+    return ""
+
+
+def adopt_cards(board=None, card_id=None, statuses=None):
+    """Plain-card candidates read straight from the board file (read-only): [{id, title, status, assignee, body,
+    workspace_path, project_id, created_by, claimed}], newest first. `card_id` picks one card whatever its status;
+    otherwise `statuses` filters (all when None)."""
+    db = kanban_db(board)
+    if not db:
+        return []
+    conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+    try:
+        have = {r[1] for r in conn.execute("pragma table_info(tasks)")}
+        want = ("id", "title", "status", "assignee", "body", "workspace_path", "project_id", "created_by",
+                "claim_lock")
+        cols = ", ".join(c if c in have else "null as %s" % c for c in want)
+        sql, args = "select %s from tasks" % cols, ()
+        if card_id:
+            sql, args = sql + " where id = ?", (card_id,)
+        elif statuses:
+            sql, args = sql + " where status in (%s)" % ",".join("?" * len(statuses)), tuple(statuses)
+        rows = conn.execute(sql + " order by id desc", args).fetchall()
+    finally:
+        conn.close()
+    keys = want[:-1] + ("claimed",)
+    return [dict(zip(keys, r[:-1] + (bool(r[-1]),))) for r in rows]
+
+
+def project_primary(project_id=None, board=None):
+    """The primary folder of the owner's Hermes project `project_id`, else of the one bound to `board` (its board_slug,
+    or the project_id its board.json names), or ''. Read-only."""
+    path = os.path.join(owner_home(), "projects.db")
+    if not os.path.isfile(path):
+        return ""
+    meta_pid = str(_board_meta(board).get("project_id") or "") if board else ""
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+        try:
+            rows = conn.execute("select id, board_slug, primary_path from projects where archived = 0").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return ""
+    for want in (lambda r: project_id and str(r[0]) == str(project_id),
+                 lambda r: board and _valid_board_slug(r[1]) == board,
+                 lambda r: meta_pid and str(r[0]) == meta_pid):
+        for r in rows:
+            if want(r) and str(r[2] or "").strip():
+                return str(r[2]).strip()
+    return ""
+
+
+def adopt_lands(card, board):
+    """Where the card's work lands: its own workspace_path, else its project's (or the board's project's) primary
+    folder, else the board's default_workdir, else ''."""
+    own = str(card.get("workspace_path") or "").strip()
+    if own:
+        return own
+    primary = project_primary(card.get("project_id"), board)
+    if primary:
+        return primary
+    return str(_board_meta(board).get("default_workdir") or "").strip() if board else ""
+
+
+def adopt_role(assignee, override=None):
+    """The crew role a plain card's assignee becomes: the owner's choice, else the assignee's mapped role when that is
+    a writer role on this install (coder -> worker), else default_writer()."""
+    writers = writer_roles()
+    for cand in (override, ADOPT_ROLE_MAP.get(str(assignee or "").strip().lower())):
+        cand = str(cand or "").strip().lower()
+        if cand in writers:
+            return cand
+    return default_writer()
+
+
+def adopt_refusals(card):
+    out = []
+    status = str(card.get("status") or "")
+    if status == "running" or card.get("claimed"):
+        out.append("running or claimed: a worker holds it, adopt it once it stops")
+    if status in ("done", "archived"):
+        out.append("%s: a finished card is history, open a new one instead" % status)
+    if is_crew_body(card.get("body")):
+        out.append("already a crew card")
+    if probe_card(card.get("created_by")):
+        out.append("a proof's probe card")
+    return out
+
+
+def adopt_plan(card, overrides=None, board=None, supersede=False):
+    """What adopting `card` (a dict from adopt_cards) would do. Changes nothing.
+
+    -> {card, board, status, from_assignee, assignee, role, refusals, contract, gaps, ready, body, diff, actions}.
+    `overrides` carries only what the owner typed (role, artifact, audience, done_when, proof_cmd, lands): the proof
+    command is never drafted. `gaps` are the contract fields only the owner can give; `ready` means no refusal and
+    no gap beyond the proof command (a card with none goes through with the verifier asking for it)."""
+    ov = {k: str(v).strip() for k, v in (overrides or {}).items() if k in ADOPT_FIELDS and str(v or "").strip()}
+    role = adopt_role(card.get("assignee"), ov.get("role"))
+    env = session_env()
+    c = {"role": role, "title": card.get("title") or "", "goal": str(card.get("title") or "").strip(),
+         "artifact": ov.get("artifact", ""), "audience": ov.get("audience", ""),
+         "done_when": ov.get("done_when", ""), "proof_cmd": ov.get("proof_cmd", ""),
+         "lands": ov.get("lands") or adopt_lands(card, board), "coordinator": coordinator_id(),
+         "origin": env["origin"], "budget": default_budget(role), "constraints": "",
+         "intake_notes": str(card.get("body") or "").strip()}
+    c["verify"] = default_verify(c)
+    gaps = contract_gaps(c)
+    refusals = adopt_refusals(card)
+    shown = dict(c)
+    for key, label in REQUIRED:
+        if not str(shown.get(key) or "").strip() and key != "proof_cmd":
+            shown[key] = "(owner: %s)" % label
+    body = render_body(shown)
+    old = str(card.get("body") or "")
+    diff = "\n".join(difflib.unified_diff(old.splitlines(), body.splitlines(), "current body", "adopted body",
+                                          lineterm=""))
+    assignee = role_profile(role)
+    if supersede:
+        actions = ["open a new card for %s on board %s" % (assignee, board or "?"),
+                   "archive %s and link both cards with comments" % card.get("id")]
+    else:
+        actions = ["edit %s body to the contract (original body kept under Intake notes)" % card.get("id"),
+                   "assign %s -> %s" % (card.get("id"), assignee),
+                   "write the origin snapshot%s" % ((" with proof command: " + c["proof_cmd"]) if c["proof_cmd"]
+                                                     else " with no proof command (the verifier asks you for one)"),
+                   "drop the kernel notify subscription, comment 'adopted into crew'"]
+        if card.get("status") in ("blocked", "triage"):
+            actions.append("lift the %s hold" % card.get("status"))
+        actions.append("note: an in-place card gets no role skill and no 60m runtime cap (--supersede does)")
+    blocking = [g for g in gaps if g != "proof command"]
+    return {"card": card.get("id"), "board": board, "status": card.get("status"),
+            "from_assignee": card.get("assignee"), "assignee": assignee, "role": role, "refusals": refusals,
+            "contract": c, "gaps": gaps, "ready": not refusals and not blocking, "body": body, "diff": diff,
+            "actions": actions, "supersede": bool(supersede)}
+
+
+def adopt_plan_text(plan):
+    lines = ["%s  [%s]  %s -> %s  board %s" % (plan["card"], plan["status"], plan["from_assignee"] or "-",
+                                              plan["assignee"], plan["board"] or "?")]
+    if plan["refusals"]:
+        return "\n".join(lines + ["  refused: " + r for r in plan["refusals"]])
+    c = plan["contract"]
+    lines.append("  role %s  lands at %s  budget %s tokens  verify %s"
+                 % (c["role"], c["lands"] or "(unknown)", c["budget"], c["verify"]))
+    lines.append("  needs you: %s" % (", ".join(plan["gaps"]) or "nothing"))
+    lines += ["  will: " + a for a in plan["actions"]]
+    if plan["diff"]:
+        lines += ["", plan["diff"]]
+    return "\n".join(lines)
+
+
+def _kanban_ok(args, board):
+    r = _kanban(args, board=board)
+    if r.returncode != 0:
+        raise RuntimeError("hermes kanban %s failed: %s" % (args[0], (r.stderr or r.stdout or "").strip()[-200:]))
+    return r
+
+
+def drop_kernel_subscription(card_id, db=None):
+    """Remove the notify subscription kanban_create's auto-subscribe wrote for a crew card, on the board file `db`
+    (the resolved board when None). The kernel notifier would wake the chat on every blocked / review_requested /
+    changes_requested / gave_up event, putting the owner back in every retry the coordinator handles; crew_notify
+    reports the ending once, so a crew card has exactly one return path."""
+    try:
+        from pathlib import Path
+        root = hermes_root()
+        if root and root not in sys.path:
+            sys.path.append(root)
+        from hermes_cli import kanban_db_connect as kbc
+        from hermes_cli import kanban_db_notify as kbn
+        conn = kbc.connect(Path(db)) if db else kbc.connect()
+        try:
+            for sub in kbn.list_notify_subs(conn, card_id):
+                kbn.remove_notify_sub(conn, task_id=card_id, platform=sub["platform"],
+                                      chat_id=sub["chat_id"], thread_id=sub.get("thread_id") or None)
+        finally:
+            conn.close()
+        return True
+    except Exception:
+        return False
+
+
+def apply_adoption(plan):
+    """Carry `plan` out, in place or as a superseding card. Owner-only; refuses a plan with a refusal or a gap the
+    owner has not filled (the proof command excepted). Every state change goes through `hermes kanban` verbs; the
+    one direct write is the crew's own origin event (finish_card). -> {card, new_card, steps}."""
+    refusal = owner_only_refusal("adopting a card")
+    if refusal:
+        raise ValueError(refusal)
+    if plan["refusals"]:
+        raise ValueError("%s: %s" % (plan["card"], "; ".join(plan["refusals"])))
+    if not plan["ready"]:
+        raise ValueError("%s: contract incomplete, the owner still owes: %s" % (plan["card"], ", ".join(plan["gaps"])))
+    board, cid, c = plan["board"], plan["card"], dict(plan["contract"])
+    steps = []
+    if plan["supersede"]:
+        with on_board(board):
+            res = open_card(c, allow_no_proof=not c["proof_cmd"])
+        new_id = res.get("id")
+        steps.append("opened %s" % new_id)
+        _kanban_ok(["comment", cid, "superseded by crew card %s (adopted)" % new_id], board)
+        _kanban_ok(["comment", new_id, "adopted from plain card %s, which is archived" % cid], board)
+        _kanban_ok(["archive", cid], board)
+        steps.append("archived %s" % cid)
+        return {"card": cid, "new_card": new_id, "steps": steps}
+    _kanban_ok(["edit", cid, "--body", plan["body"]], board)
+    steps.append("body rewritten")
+    _kanban_ok(["assign", cid, plan["assignee"]], board)
+    steps.append("assigned %s" % plan["assignee"])
+    with on_board(board):
+        finish_card(cid, c, plan["assignee"])
+        steps.append("origin recorded")
+        steps.append("notify subscription dropped" if drop_kernel_subscription(cid, kanban_db())
+                     else "notify subscription not touched")
+        _kanban_ok(["comment", cid, "adopted into crew: role %s, was assigned to %s"
+                    % (plan["role"], plan["from_assignee"] or "nobody")], board)
+        steps.append("commented")
+        if plan["status"] in ("blocked", "triage"):
+            lifted = lift_block(cid)
+            steps.append("hold lifted: %s" % (lifted.get("out") or lifted.get("status")))
+    return {"card": cid, "new_card": None, "steps": steps}
+
+
+def adopt_run(card=None, board=None, all_plain=False, statuses=ADOPT_STATUSES, overrides=None, apply=False,
+              supersede=False, yes=False):
+    """The /crew-adopt command: (rc, text, plans). Plan only unless `apply`; a bulk apply also needs `yes`."""
+    if bool(card) == bool(all_plain):
+        raise ValueError("name one card (--card ID) or --all-plain")
+    if apply:
+        refusal = owner_only_refusal("adopting a card")
+        if refusal:
+            raise ValueError(refusal)
+        if all_plain and not yes:
+            raise ValueError("--apply with --all-plain changes every eligible card: add --yes")
+    if board and not board_is_live(board):
+        raise ValueError("no such board: %s" % board)
+    board = board or (card_home_board(card) if card else None) or resolve_board()[0]
+    if card:
+        cards = adopt_cards(board, card_id=card)
+        if not cards:
+            raise ValueError("no card %s on board %s" % (card, board))
+    else:
+        cards = [c for c in adopt_cards(board, statuses=tuple(statuses)) if not adopt_refusals(c)]
+    plans = [adopt_plan(c, overrides, board, supersede) for c in cards]
+    if not plans:
+        return 0, "no plain cards to adopt on board %s" % board, plans
+    lines = [adopt_plan_text(p) for p in plans]
+    rc = 0
+    if apply:
+        for p in plans:
+            try:
+                done = apply_adoption(p)
+                lines.append("adopted %s%s: %s" % (done["card"], (" -> " + done["new_card"]) if done["new_card"] else "",
+                                                   "; ".join(done["steps"])))
+            except (ValueError, RuntimeError) as exc:
+                lines.append("not adopted: %s" % exc)
+                rc = 4
+    else:
+        lines.append("plan only: nothing changed. Add --apply (CLI) or `apply` (slash) to carry it out.")
+    return rc, "\n\n".join(lines), plans
+
+
 def ledger_spent(card_id):
     """(used, budget) over every budget ledger of the card, this home and every profile home, the
     `.spent` copies a retry keeps included: what the card has cost so far and what it was given."""
@@ -3067,6 +3343,20 @@ def fmt_tokens(n):
     if n >= 1000:
         return "%.0fk" % (n / 1000.0)
     return str(n)
+
+
+def cmd_adopt(args):
+    overrides = {"role": args.role, "artifact": args.artifact, "audience": getattr(args, "for"),
+                 "done_when": args.done_when, "proof_cmd": args.proof_cmd, "lands": args.lands}
+    rc, text, plans = adopt_run(card=args.card, board=args.board, all_plain=args.all_plain,
+                                statuses=[s.strip() for s in args.status.split(",") if s.strip()],
+                                overrides=overrides, apply=args.apply, supersede=args.supersede, yes=args.yes)
+    if args.json:
+        print(json.dumps({"plans": [{k: v for k, v in p.items() if k != "diff"} for p in plans],
+                          "applied": bool(args.apply and rc == 0), "report": text}, indent=1))
+    else:
+        print(text)
+    return rc
 
 
 def cmd_show_contract(args):
@@ -3204,6 +3494,19 @@ def main():
     rs.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("show-contract")
     s.add_argument("--card", required=True)
+    ad = sub.add_parser("adopt", help="turn a plain card into a crew card in place (or --supersede it); prints the plan "
+                                      "and the body diff, changes nothing without --apply")
+    ad.add_argument("--board", dest="board", default=argparse.SUPPRESS, metavar="SLUG")
+    ad.add_argument("--card", default=None)
+    ad.add_argument("--all-plain", action="store_true", help="every eligible plain card on the board (plan only "
+                                                             "unless --apply --yes)")
+    ad.add_argument("--status", default=",".join(ADOPT_STATUSES), help="with --all-plain: statuses to take")
+    for name in ("role", "artifact", "for", "done-when", "proof-cmd", "lands"):
+        ad.add_argument("--" + name, default=None)
+    ad.add_argument("--apply", action="store_true")
+    ad.add_argument("--yes", action="store_true")
+    ad.add_argument("--supersede", action="store_true")
+    ad.add_argument("--json", action="store_true")
     pc = sub.add_parser("proof-check", help="read-only: would a proof command run in safe mode? ok | flagged: "
                                             "<reason> | hardline: <reason>")
     pc.add_argument("--command", required=True)
@@ -3310,6 +3613,8 @@ def run_command(args):
         if args.cmd == "resume":
             print(resume_text(args.target, board=args.board, dry_run=args.dry_run))
             return 0
+        if args.cmd == "adopt":
+            return cmd_adopt(args)
         if args.cmd == "proof-check":
             print(crew_safety.proof_check(args.command))
             return 0

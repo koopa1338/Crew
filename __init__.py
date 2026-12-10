@@ -18,6 +18,9 @@ The owner's surface is five entries:
   /crew-resume [<card>|all] [--board B] [--dry-run]  no argument lists every card that is down on any board
                           and why; a card id resumes it on whichever board holds it; all resumes every card
                           /crew-stop parked and prints the ones that need the owner.
+  /crew-adopt <card|--board B --all-plain> [field=value ...] [apply]  turn plain kanban cards into crew cards
+                          in place: with no `apply` it prints the contract it would write, the diff and
+                          what only the owner can give; `apply` is the owner's alone.
   /crew-unstuck <card>    the same for one card (kept as an alias): a triage card leaves triage
                           unchanged, a blocked card (or one /crew-stop parked) is unblocked.
   /crew-diagnose [state]  a skill like the intake, so it runs in the invoking session's own turn: every
@@ -49,6 +52,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -71,7 +75,8 @@ HOME = os.environ.get("HERMES_HOME") or _default_home()
 HERE = os.path.dirname(os.path.abspath(__file__))
 USAGE = ("Usage: /crew <what you want>  (intake, asks its questions) | /crew-status [--board SLUG | --all] | /crew-boards"
          " | /crew-graph <card id|latest> [--watch N | --html [PATH]] | /crew-stop [<card id>] [--archive] [--dry-run]"
-         " | /crew-resume [<card id>|all] [--board SLUG] [--dry-run] | /crew-unstuck <card id>"
+         " | /crew-resume [<card id>|all] [--board SLUG] [--dry-run] | /crew-adopt <card id|--board SLUG --all-plain>"
+         " [field=value ...] [apply] | /crew-unstuck <card id>"
          " | /crew-diagnose [state]  (read-only)")
 
 # One slash command per option: the option lives in the command name, so /crew-status takes no
@@ -94,6 +99,9 @@ COMMANDS = [
     ("crew-resume", "resume", "[<card id>|all] [--board SLUG] [--dry-run]",
      "Continue parked cards on any board: no argument lists what is down and why, a card id resumes it, all resumes "
      "every card /crew-stop parked"),
+    ("crew-adopt", "adopt", "<card id | --board SLUG --all-plain> [field=value ...] [apply]",
+     "Turn plain cards into crew cards: shows the contract it would write and what only you can give (artifact, for, "
+     "done-when, proof-cmd); apply carries it out in place (supersede opens a new card instead)"),
     ("crew-unstuck", "unstuck", "<card id>",
      "Put a stuck or parked card back in the queue: out of triage with no change, or unblock it (one card, any board)"),
     ("crew-safety", "safety", "[brave|safe]",
@@ -282,6 +290,52 @@ def _cmd_resume(rest=""):
         return "crew-resume failed: %s" % exc
 
 
+def _cmd_adopt(rest=""):
+    """/crew-adopt <card|--board B --all-plain> [--status S] [field=value ...] [supersede] [apply] [yes]: the plan
+    (crew_card.adopt_run) with no model call; `apply` carries it out (owner-only), a bulk apply also needs `yes`."""
+    tool = _card_tool()
+    if tool is None:
+        return "crew_card.py not found - run install.py --check"
+    usage = ("Usage: /crew-adopt <card id | --board SLUG --all-plain [--status todo,blocked,ready]> "
+             "[role=R] [artifact=X] [for=Y] [done-when=Z] [proof-cmd=C] [lands=P] [supersede] [apply] [yes]")
+    try:
+        words = shlex.split(rest or "")
+    except ValueError as exc:
+        return "%s\n(%s)" % (usage, exc)
+    fields = {"role": "role", "artifact": "artifact", "for": "audience", "done-when": "done_when",
+              "proof-cmd": "proof_cmd", "lands": "lands"}
+    opts = {"card": None, "board": None, "all_plain": False, "apply": False, "supersede": False, "yes": False}
+    statuses, overrides, i = list(tool.ADOPT_STATUSES), {}, 0
+    while i < len(words):
+        w = words[i]
+        key, eq, val = w.partition("=")
+        if w in ("--board", "--status") and i + 1 < len(words):
+            if w == "--board":
+                opts["board"] = words[i + 1]
+            else:
+                statuses = [s for s in words[i + 1].split(",") if s]
+            i += 1
+        elif w in ("--all-plain", "all-plain"):
+            opts["all_plain"] = True
+        elif w.lstrip("-") in ("apply", "supersede", "yes"):
+            opts[w.lstrip("-")] = True
+        elif eq and key.lstrip("-") in fields:
+            overrides[fields[key.lstrip("-")]] = val
+        elif not w.startswith("-") and not eq and opts["card"] is None:
+            opts["card"] = w
+        else:
+            return usage
+        i += 1
+    if bool(opts["card"]) == opts["all_plain"]:
+        return usage
+    try:
+        return tool.adopt_run(statuses=statuses, overrides=overrides, **opts)[1]
+    except ValueError as exc:
+        return "refused: %s" % exc
+    except Exception as exc:  # noqa: BLE001 - a board call must never break the chat turn
+        return "crew-adopt failed: %s" % exc
+
+
 # The one pass that walks the whole board rather than one card: (script, timeout seconds).
 _MAINTENANCE = {
     # stop kills processes and waits for each signal to land, so it gets the longer ceiling
@@ -406,7 +460,7 @@ def _cmd_proof(rest):
 
 def _option_handler(action):
     """One slash command per option: the name carries the option, the text after it is its args."""
-    run = {"status": _cmd_status, "overview": _cmd_boards, "graph": _cmd_graph, "unstuck": _cmd_unstuck, "resume": _cmd_resume,
+    run = {"status": _cmd_status, "overview": _cmd_boards, "graph": _cmd_graph, "unstuck": _cmd_unstuck, "resume": _cmd_resume, "adopt": _cmd_adopt,
            "stop": lambda rest: _cmd_maintenance("stop", rest), "safety": _cmd_safety,
            "proof": _cmd_proof, "lineup": _cmd_lineup}[action]
 
@@ -1229,20 +1283,8 @@ def _drop_kernel_subscription(card_id, db=None):
     gave_up event (gateway/kanban_watchers_notifier.py TERMINAL_KINDS), which would put the owner back
     in every retry the coordinator is handling. crew_notify (run by the coordinator pass) reports the ending once
     and raises an owner question only through an ask_owner decision, so a crew card has exactly one return path."""
-    try:
-        from pathlib import Path
-        from hermes_cli import kanban_db_connect as kbc
-        from hermes_cli import kanban_db_notify as kbn
-        conn = kbc.connect(Path(db)) if db else kbc.connect()
-        try:
-            for sub in kbn.list_notify_subs(conn, card_id):
-                kbn.remove_notify_sub(conn, task_id=card_id, platform=sub["platform"],
-                                      chat_id=sub["chat_id"], thread_id=sub.get("thread_id") or None)
-        finally:
-            conn.close()
-        return True
-    except Exception:
-        return False
+    tool = _card_tool()
+    return tool.drop_kernel_subscription(card_id, db) if tool is not None else False
 
 
 def _created_card_id(result):

@@ -249,6 +249,12 @@ instead (at most 6 children, never two writers on one artifact; the tool refuses
 and names the ones that wait on the owner. `--dry-run` changes nothing. Never unblock anything yourself in the
 intake: point the owner at these.
 
+`/crew-adopt <card>` turns a plain card (free-text body, written before crew) into a crew card in place: with no
+`apply` it prints the contract it would write and the fields only the owner can give (Artifact, For, Done when, the
+proof command); `/crew-adopt <card> artifact=... for=... done-when=... proof-cmd=... apply` carries it out, owner
+only. Never apply it yourself and never invent a proof command: it comes from the owner's `proof-cmd=` or stays
+empty so the verifier asks. `--board B --all-plain` plans every eligible card; its `apply` needs `yes`.
+
 ## Never
 
 - Start the intake, ask contract questions or open a card on anything but a literal /crew turn (or, for
