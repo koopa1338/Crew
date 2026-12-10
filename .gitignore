@@ -16,3 +16,4 @@ ui/node_modules/
 crew/attention_acks.json
 Test_output/
 scripts/crewgraph.json
+.worktrees/
