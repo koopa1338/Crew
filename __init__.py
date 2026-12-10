@@ -296,7 +296,7 @@ def _cmd_adopt(rest=""):
     tool = _card_tool()
     if tool is None:
         return "crew_card.py not found - run install.py --check"
-    usage = ("Usage: /crew-adopt <card id | --board SLUG --all-plain [--status todo,blocked,ready]> "
+    usage = ("Usage: /crew-adopt <card id | --board SLUG --all-plain [--status todo,ready]> "
              "[role=R] [artifact=X] [for=Y] [done-when=Z] [proof-cmd=C] [lands=P] [supersede] [apply] [yes]")
     try:
         words = shlex.split(rest or "")
@@ -1205,6 +1205,23 @@ def _create_refusal(text):
     return {"action": "block", "message": "crew card refused: " + text}
 
 
+# The surfaces whose process cwd is the owner's own folder: the interactive CLI (and a bare process with no session
+# surface). A messaging gateway or Desktop backend runs from wherever it was started, so its cwd names no project.
+_CWD_SURFACES = ("", "cli")
+
+
+def _intake_board(tool):
+    """The board an intake kanban_create must name, or None to leave the kernel's own pick (Hermes's active board):
+    an explicit CREW_BOARD always; this folder's project board only where the process cwd is the owner's session
+    folder (_CWD_SURFACES), never from a gateway's start directory. A pin or the current board adds nothing."""
+    slug, _, source = tool.resolve_board()
+    if source == "explicit":
+        return slug
+    if source in ("project", "project-board") and _surface() in _CWD_SURFACES:
+        return slug
+    return None
+
+
 def _create_guard(args, session_id, turn_id):
     """pre_tool_call for the intake's `kanban_create`: the same gate as `crew_card.py open`, plus the
     contract check on the body the model wrote, and the canonical card the tool then creates.
@@ -1232,6 +1249,13 @@ def _create_guard(args, session_id, turn_id):
     if waited:
         return _create_refusal(waited)
     title = str(args.get("title") or "").strip()
+    named_board = str(args.get("board") or "").strip()
+    if named_board and not tool._valid_board_slug(named_board):
+        return _create_refusal("board=%r is not a valid board name. Leave board out (crew picks the board) or name "
+                               "a live board, then call kanban_create again." % named_board)
+    if named_board and not tool.board_is_live(named_board):
+        return _create_refusal("board %r is not a live board. Leave board out (crew picks the board) or name a "
+                               "live board, then call kanban_create again." % named_board)
     c = tool.parse_contract(str(args.get("body") or ""))
     c["title"] = title
     origin = _session_origin()
@@ -1239,7 +1263,7 @@ def _create_guard(args, session_id, turn_id):
         c["origin"] = origin
     c["coordinator"] = tool.coordinator_id(_session_get("HERMES_SESSION_ID"))
     try:
-        with tool.on_board(str(args.get("board") or "").strip()):
+        with tool.on_board(named_board):
             c = tool.prepare_contract(c)
     except ValueError as exc:
         return _create_refusal("%s. Ask the owner for exactly these fields (clarify), then call "
@@ -1252,15 +1276,13 @@ def _create_guard(args, session_id, turn_id):
     new = {"body": body, "assignee": assignee,
            "skills": tool.card_skills(assignee, c["role"]),
            "max_runtime_seconds": 3600}
-    if not str(args.get("board") or "").strip():
-        # the kernel's own pick is Hermes's active board; crew's (CREW_BOARD, this folder's project) can differ,
-        # and the card must land where every crew read looks for it
+    if not named_board:
         try:
-            named = tool.board_argv()
+            named = _intake_board(tool)
         except ValueError as exc:
             return _create_refusal("%s. Fix CREW_BOARD, then call kanban_create again." % exc)
         if named:
-            new["board"] = named[-1]
+            new["board"] = named
     model, provider, pick = c.get("model"), c.get("provider"), None
     if c.get("route") == "auto":
         pick = tool.route_pick(tool.role_task_class(c.get("role")), title or c.get("goal") or "",

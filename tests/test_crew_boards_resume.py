@@ -254,5 +254,87 @@ class ResumeActionTests(ResumeCase):
         self.assertEqual("ready", self.status(self.beta_db, "t_stuck"))
 
 
+class ParkAfterAskTests(ResumeCase):
+    def park(self, db, cid, kind="scheduled"):
+        conn = sqlite3_connect(db)
+        conn.execute("update tasks set status = ? where id = ?", ("scheduled" if kind == "scheduled" else "blocked", cid))
+        conn.commit()
+        conn.close()
+        self.event(db, cid, kind, {"reason": OWNER_STOP % cid})
+
+    def asked(self, db, cid):
+        self.card(db, cid, "blocked")
+        self.event(db, cid, "blocked", {"reason": "needs a decision"})
+        self.event(db, cid, "crew_decision", {"decision": "ask_owner", "question": "Which region?"})
+
+    def test_a_question_parked_by_stop_is_needs_you_and_resume_all_leaves_it(self):
+        self.asked(self.alpha_db, "t_q")
+        self.park(self.alpha_db, "t_q")
+        self.card(self.beta_db, "t_p", "running")
+        self.park(self.beta_db, "t_p", "blocked")
+        entries = {e["id"]: e for e in crew_card.resume_entries()}
+        self.assertEqual("needs-you", entries["t_q"]["kind"])
+        self.assertEqual("Which region?", entries["t_q"]["ask"])
+        self.assertEqual("parked", entries["t_p"]["kind"])
+        out = crew_card.resume_text("all")
+        self.assertEqual("scheduled", self.status(self.alpha_db, "t_q"))
+        self.assertEqual("ready", self.status(self.beta_db, "t_p"))
+        self.assertEqual([["beta"]], [[c[c.index("--board") + 1]] for c in self.calls if "unblock" in c])
+        self.assertIn("needs you: alpha  t_q", out)
+        self.assertIn("Which region?", out)
+
+    def test_a_park_on_top_of_a_plain_block_is_not_resumed_by_all(self):
+        self.card(self.alpha_db, "t_b", "blocked")
+        self.event(self.alpha_db, "t_b", "blocked", {"reason": "proof command missing"})
+        self.park(self.alpha_db, "t_b")
+        entry = crew_card.resume_entries()[0]
+        self.assertEqual(("needs-you", ""), (entry["kind"], entry["ask"]))
+        self.assertIn("proof command missing", entry["why"])
+        crew_card.resume_text("all")
+        self.assertEqual("scheduled", self.status(self.alpha_db, "t_b"))
+        self.assertEqual([], self.calls)
+
+    def test_an_open_proof_question_counts_as_the_owners(self):
+        self.card(self.alpha_db, "t_pr", "running")
+        self.event(self.alpha_db, "t_pr", "crew_decision",
+                   {"decision": "ask_owner", "proof_ask": {"kind": "rescope", "proposed": "pytest -q"}})
+        self.event(self.alpha_db, "t_pr", "claimed", {})
+        self.park(self.alpha_db, "t_pr", "blocked")
+        entry = crew_card.resume_entries()[0]
+        self.assertEqual("needs-you", entry["kind"])
+        self.assertIn("pytest -q", entry["ask"])
+        self.event(self.alpha_db, "t_pr", "proof_confirm", {"by": "owner", "proof_cmd": "pytest -q"})
+        self.assertEqual("parked", crew_card.resume_entries()[0]["kind"])
+
+    def test_an_answered_question_then_a_park_resumes(self):
+        self.asked(self.alpha_db, "t_q")
+        self.event(self.alpha_db, "t_q", "unblocked", {})
+        self.event(self.alpha_db, "t_q", "claimed", {})
+        self.park(self.alpha_db, "t_q", "blocked")
+        self.assertEqual("parked", crew_card.resume_entries()[0]["kind"])
+        crew_card.resume_text("all")
+        self.assertEqual("ready", self.status(self.alpha_db, "t_q"))
+
+    def test_an_unreadable_board_is_skipped_not_fatal(self):
+        self.asked(self.beta_db, "t_q")
+        with open(self.alpha_db, "wb") as fh:
+            fh.write(b"not a sqlite file" * 64)
+        self.assertEqual(["t_q"], [e["id"] for e in crew_card.resume_entries()])
+
+
+class PinnedReadTests(ResumeCase):
+    def test_status_all_and_another_board_are_refused_under_a_pin(self):
+        self.seed()
+        os.environ["HERMES_KANBAN_DB"] = self.alpha_db
+        for text in (crew_card.status_text(all_boards=True), crew_card.status_text(board="beta"),
+                     crew_card.resume_text(), crew_card.resume_text("all"), crew_card.resume_text(board="beta")):
+            self.assertTrue(text.startswith("refused:"), text)
+            self.assertIn("pinned", text)
+        self.assertNotIn("== ", crew_card.status_text(board="alpha"))
+        self.assertIn("t_ask", crew_card.status_text(board="alpha"))
+        self.assertIn("t_ask", crew_card.status_text())
+        self.assertEqual([], self.calls)
+
+
 if __name__ == "__main__":
     unittest.main()

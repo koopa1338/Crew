@@ -345,6 +345,84 @@ class IntakeBoardTests(BoardCase):
         self.plug.crew_intake_preload(user_message="/crew put up a status page", session_id="S1", turn_id="T1")
         self.assertNotIn("board", self.guard()["args"])
 
+    def test_a_gateway_chat_never_takes_the_board_from_its_process_folder(self):
+        self.project("p1", self.proj, "alpha")
+        self.plug.crew_intake_preload(user_message="/crew put up a status page", session_id="S1", turn_id="T1")
+        for surface in ("telegram", "desktop"):
+            with mock.patch.object(os, "getcwd", return_value=self.proj), \
+                    mock.patch.dict(os.environ, {"HERMES_SESSION_PLATFORM": surface}):
+                res = self.guard()
+            self.assertEqual("modify", res["action"], res)
+            self.assertNotIn("board", res["args"])
+        with mock.patch.object(os, "getcwd", return_value=self.proj), \
+                mock.patch.dict(os.environ, {"HERMES_SESSION_PLATFORM": "telegram", "CREW_BOARD": "beta"}):
+            self.assertEqual("beta", self.guard()["args"].get("board"))
+        with mock.patch.object(os, "getcwd", return_value=self.proj), \
+                mock.patch.dict(os.environ, {"HERMES_SESSION_SOURCE": "cli"}):
+            self.assertEqual("alpha", self.guard()["args"].get("board"))
+
+    def test_a_malformed_or_dead_board_from_the_model_gets_its_own_refusal(self):
+        self.plug.crew_intake_preload(user_message="/crew put up a status page", session_id="S1", turn_id="T1")
+        for bad, words in (("../escape", "not a valid board name"), ("gone", "not a live board"),
+                           ("nope", "not a live board")):
+            res = self.guard(board=bad)
+            self.assertEqual("block", res["action"])
+            self.assertIn(words, res["message"])
+            self.assertNotIn("contract incomplete", res["message"])
+            self.assertNotIn("Ask the owner", res["message"])
+
+
+class PinAndExplicitTests(BoardCase):
+    def test_a_pin_naming_a_missing_file_stays_the_pin_and_never_reaches_the_project(self):
+        self.project("p1", self.proj, "alpha")
+        missing = os.path.join(self.home, "not-yet.db")
+        for var in ("HERMES_KANBAN_DB", "KANBAN_DB"):
+            os.environ[var] = missing
+            with mock.patch.object(crew_card, "_project_rows", side_effect=AssertionError("no project lookup")):
+                self.assertEqual(("default", missing, "pin"), crew_card.resolve_board(cwd=self.proj))
+                self.assertIsNone(crew_card.kanban_db())
+                self.assertEqual([], crew_card.board_argv())
+            os.environ.pop(var)
+        self.assertEqual("project", crew_card.resolve_board(cwd=self.proj)[2])
+
+    def test_an_explicit_board_that_is_not_live_is_refused(self):
+        for slug in ("gone", "nope"):
+            os.environ["CREW_BOARD"] = slug
+            with self.assertRaises(ValueError) as ctx:
+                crew_card.resolve_board()
+            self.assertIn("no live board", str(ctx.exception))
+            os.environ["HERMES_KANBAN_TASK"] = "t_w"
+            with self.assertRaises(ValueError):
+                crew_card.resolve_board()
+            os.environ.pop("HERMES_KANBAN_TASK")
+        with self.assertRaises(ValueError):
+            crew_card.resolve_board(board="gone")
+        os.environ.pop("CREW_BOARD")
+        self.assertEqual("explicit", crew_card.resolve_board(board="default")[2])
+
+    def test_a_bad_crew_board_does_not_break_the_import_of_stop_or_heal(self):
+        for value in ("../escape", "gone"):
+            env = dict(os.environ, CREW_BOARD=value, HERMES_BIN="/bin/false")
+            for mod in ("crew_stop", "crew_heal"):
+                done = subprocess.run([sys.executable, "-c", "import %s; print(%s.KANBAN_DB)" % (mod, mod)],
+                                      cwd=str(REPO / "scripts"), env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, done.returncode, (mod, value, done.stderr[-400:]))
+                self.assertTrue(done.stdout.strip().endswith("kanban.db"), done.stdout)
+        os.environ["CREW_BOARD"] = "gone"
+        self.assertIsNone(crew_card.safe_kanban_db())
+        os.environ.pop("CREW_BOARD")
+
+    def test_pin_refusal_allows_only_the_pinned_file(self):
+        self.assertEqual("", crew_card.pin_refusal("beta", True))
+        os.environ["HERMES_KANBAN_DB"] = self.alpha_db
+        self.assertIn("pinned", crew_card.pin_refusal(None, True))
+        self.assertIn("pinned", crew_card.pin_refusal("beta"))
+        self.assertIn("pinned", crew_card.pin_refusal("default"))
+        self.assertEqual("", crew_card.pin_refusal("alpha"))
+        self.assertEqual("", crew_card.pin_refusal())
+        os.environ["HERMES_KANBAN_DB"] = make_db(os.path.join(self.home, "proof", "kanban.db"))
+        self.assertIn("pinned", crew_card.pin_refusal("default"))
+
 
 if __name__ == "__main__":
     unittest.main()

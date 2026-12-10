@@ -38,7 +38,7 @@ SCHEMA = (
     "create table if not exists tasks (id text primary key, title text, status text, assignee text, body text,"
     " model_override text, provider_override text, created_by text, created_at integer, block_kind text,"
     " result text, last_failure_error text, consecutive_failures integer default 0, session_id text,"
-    " started_at integer, completed_at integer);"
+    " started_at integer, completed_at integer, skills text);"
     "create table if not exists task_events (id integer primary key autoincrement, task_id text, run_id text,"
     " kind text, payload text, created_at integer);"
     "create table if not exists task_runs (id integer primary key autoincrement, task_id text, status text,"
@@ -151,6 +151,74 @@ class StopTests(MultiBoardCase):
         self.stop("t_aaaa")
         self.assertEqual(crew_stop.KANBAN_DB, self.default_db)
 
+    def event(self, db, cid, kind, payload):
+        conn = sqlite3.connect(db)
+        conn.execute("insert into task_events (task_id, kind, payload) values (?, ?, ?)", (cid, kind, json.dumps(payload)))
+        conn.commit()
+        conn.close()
+
+    def test_all_parks_a_card_waiting_on_a_question_and_the_question_stays_the_owners(self):
+        self.card(self.alpha_db, "t_qqqq", "blocked")
+        self.event(self.alpha_db, "t_qqqq", "blocked", {"reason": "needs a decision"})
+        self.event(self.alpha_db, "t_qqqq", "crew_decision", {"decision": "ask_owner", "question": "Which region?"})
+        self.card(self.beta_db, "t_bbbb", "todo")
+        code, text = self.stop("--all")
+        self.assertEqual(code, 0, text)
+        self.assertEqual("scheduled", self.status(self.alpha_db, "t_qqqq"))
+        entries = {e["id"]: e for e in crew_card.resume_entries()}
+        self.assertEqual("needs-you", entries["t_qqqq"]["kind"])
+        self.assertEqual("Which region?", entries["t_qqqq"]["ask"])
+        self.assertEqual("parked", entries["t_bbbb"]["kind"])
+        self.assertIn("Which region?", crew_card.resume_text())
+        out = crew_card.resume_text("all")
+        self.assertIn("needs you: alpha  t_qqqq", out)
+        self.assertEqual("scheduled", self.status(self.alpha_db, "t_qqqq"))
+        self.assertFalse([a for a, _ in self.calls if "unblock" in a and "t_qqqq" in a])
+
+
+class StopPinTests(MultiBoardCase):
+    def pin(self, db, task=None):
+        os.environ["HERMES_KANBAN_DB"] = db
+        if task:
+            os.environ["HERMES_KANBAN_TASK"] = task
+
+    def test_a_pinned_run_never_finds_a_card_on_another_board(self):
+        self.card(self.beta_db, "t_bbbb", "running")
+        for task in (None, "t_worker"):
+            self.pin(self.default_db, task)
+            self.assertIsNone(crew_stop.db_of("t_bbbb"))
+            self.assertEqual(3, self.stop("t_bbbb")[0])
+        self.assertEqual("running", self.status(self.beta_db, "t_bbbb"))
+        self.assertFalse([a for a, _ in self.calls if "t_bbbb" in a])
+
+    def test_a_dispatched_run_without_a_pin_does_not_search_either(self):
+        self.card(self.beta_db, "t_bbbb", "running")
+        os.environ["HERMES_KANBAN_TASK"] = "t_worker"
+        self.assertIsNone(crew_stop.db_of("t_bbbb"))
+
+    def test_a_pinned_run_finds_its_own_card(self):
+        self.card(self.default_db, "t_dddd", "todo")
+        self.pin(self.default_db, "t_worker")
+        self.assertEqual(self.default_db, crew_stop.db_of("t_dddd"))
+
+    def test_all_and_another_board_are_refused_under_a_pin_and_nothing_is_parked(self):
+        for db, cid in ((self.default_db, "t_dddd"), (self.alpha_db, "t_aaaa"), (self.beta_db, "t_bbbb")):
+            self.card(db, cid, "todo")
+        self.pin(self.default_db)
+        for argv in (("--all",), ("--board", "beta")):
+            code, text = self.stop(*argv)
+            self.assertEqual(2, code)
+            self.assertIn("refused", text)
+            self.assertIn("pinned", text)
+            with self.assertRaises(ValueError):
+                crew_stop.scope_dbs(argv[-1] if argv[0] == "--board" else None, argv[0] == "--all")
+        self.assertEqual([], self.calls)
+        self.assertEqual(["todo"] * 3, [self.status(db, c) for db, c in ((self.default_db, "t_dddd"),
+                                                                          (self.alpha_db, "t_aaaa"),
+                                                                          (self.beta_db, "t_bbbb"))])
+        self.assertEqual(0, self.stop("--board", "default")[0])
+        self.assertEqual("scheduled", self.status(self.default_db, "t_dddd"))
+
 
 class DiagnoseTests(MultiBoardCase):
     def test_a_card_on_another_board_is_found(self):
@@ -197,7 +265,9 @@ class GraphTests(MultiBoardCase):
         conn.close()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            crew_graph.main(["--card", "t_aaaa", "--no-color"])
+            code = crew_graph.main(["--card", "t_aaaa", "--no-color"])
+        self.assertEqual(0, code, out.getvalue())
+        self.assertIn("t_aaaa", out.getvalue())
         self.assertNotIn("card not found", out.getvalue())
 
     def test_an_unknown_card_is_not_found(self):

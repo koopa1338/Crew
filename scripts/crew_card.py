@@ -580,16 +580,20 @@ def resolve_board(cwd=None, board=None):
       so nothing outranks it. 2 "explicit": `board`, then on_board()'s scope, then CREW_BOARD; a malformed slug is
       refused, never guessed past. 3 a dispatched run (HERMES_KANBAN_TASK) skips the project lookup: its board is
       the dispatcher's. 4/5 "project" / "project-board": project_board(cwd). 6 "current": Hermes's own
-      kanban_db_path() where hermes_cli is importable, else _kanban_db_fallback()."""
-    for path in (os.environ.get("HERMES_KANBAN_DB") or "", os.environ.get("KANBAN_DB") or ""):
-        path = path.strip()
-        if path and os.path.exists(path):
-            return board_slug(path), path, "pin"
+      kanban_db_path() where hermes_cli is importable, else _kanban_db_fallback().
+
+    A pin naming a file that does not exist yet still answers "pin" (kanban_db() then gives None): an isolated run
+    must never fall through to a live board. An explicit slug naming no live board is refused like a malformed one."""
+    pin = kanban_pin()
+    if pin:
+        return board_slug(pin), pin, "pin"
     want = str(board or _BOARD or os.environ.get("CREW_BOARD") or "").strip()
     if want:
         slug = _valid_board_slug(want)
         if not slug:
             raise ValueError("invalid board slug %r" % want)
+        if not board_is_live(slug):
+            raise ValueError("no live board %r" % slug)
         return slug, board_db_path(slug), "explicit"
     if not os.environ.get("HERMES_KANBAN_TASK"):
         found = project_board(cwd)
@@ -601,10 +605,41 @@ def resolve_board(cwd=None, board=None):
     return (board_slug(path) if path else DEFAULT_BOARD), path, "current"
 
 
+def kanban_pin():
+    """The HERMES_KANBAN_DB / KANBAN_DB path this process is pinned to (whether or not the file exists yet), or ''."""
+    for path in (os.environ.get("HERMES_KANBAN_DB") or "", os.environ.get("KANBAN_DB") or ""):
+        if path.strip():
+            return path.strip()
+    return ""
+
+
+def pin_refusal(board=None, everything=False):
+    """The refusal text when this process is pinned to one board file and the call reaches past it: every board
+    (`everything`) or a board other than the pinned one. '' when there is no pin or the call stays on it."""
+    pin = kanban_pin()
+    if not pin:
+        return ""
+    if everything:
+        return "this run is pinned to one board (%s): every-board reads and changes are refused" % pin
+    same = os.path.normcase(os.path.realpath(board_db_path(board) or "")) == os.path.normcase(os.path.realpath(pin))
+    if board and not same:
+        return "this run is pinned to the board file %s: board %s is refused" % (pin, board)
+    return ""
+
+
 def kanban_db(board=None):
     """The crew's board file (resolve_board()), or None when it does not exist."""
     path = resolve_board(board=board)[1]
     return path if path and os.path.exists(path) else None
+
+
+def safe_kanban_db():
+    """kanban_db(), or None when CREW_BOARD names a malformed or dead board: for a module's import-time default,
+    where a raise would break every import of it."""
+    try:
+        return kanban_db()
+    except ValueError:
+        return None
 
 
 def board_argv(board=None):
@@ -1047,7 +1082,7 @@ def render_body(c):
             "does not count.",
         ]
     if str(c.get("intake_notes") or "").strip():
-        lines += ["", ADOPT_NOTES_HEAD, str(c["intake_notes"]).strip()]
+        lines += ["", ADOPT_NOTES_HEAD] + ["> " + ln for ln in str(c["intake_notes"]).strip().splitlines()]
     return "\n".join(lines) + "\n"
 
 
@@ -2409,8 +2444,11 @@ def pending_proof_ask(card_id, board=None):
     the owner's /crew-proof answer closes it. Read on the board the card lives on."""
     board = board or card_home_board(card_id)
     db = kanban_db(board) if board else kanban_db()
-    if not db:
-        return None
+    return proof_ask_in(db, card_id) if db else None
+
+
+def proof_ask_in(db, card_id):
+    """pending_proof_ask read straight from the board file `db`."""
     rows = q_db(db, "select kind, payload from task_events where task_id = ? and kind in "
                     "('crew_decision', 'proof_confirm') order by id", (card_id,))
     ask = None
@@ -2424,6 +2462,45 @@ def pending_proof_ask(card_id, board=None):
         elif isinstance(data, dict) and data.get("decision") == "ask_owner" and isinstance(data.get("proof_ask"), dict):
             ask = data["proof_ask"]
     return ask
+
+
+OWNER_WAIT_KINDS = ("crew_decision", "proof_confirm", "blocked", "block_loop_detected", "gave_up", "scheduled",
+                    "unblocked", "specified", "claimed", "completed")
+
+
+def owner_wait(db, card_id):
+    """What the card waits on from the owner, read from its events on the board file `db`: {"ask", "held"}.
+
+    `ask` is the open coordinator question: an ask_owner decision newer than the last block that is not a
+    /crew-stop park, with no unblock, claim, triage exit or other decision after it; a proof question the owner has
+    not answered counts too. `held` is the reason of the block the card was in when nothing has moved it since
+    (a /crew-stop park on top of it keeps it): a parked card with a `held` was blocked before the owner stopped it,
+    and resuming it would skip that block. Both '' when the card waits on nothing."""
+    out = {"ask": "", "held": ""}
+    rows = q_db(db, "select kind, payload from task_events where task_id = ? and kind in (%s) order by id"
+                % ",".join("?" * len(OWNER_WAIT_KINDS)), (card_id,) + OWNER_WAIT_KINDS)
+    for kind, payload in rows:
+        try:
+            data = json.loads(payload or "{}")
+        except ValueError:
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        reason = " ".join(str(data.get("reason") or "").split())
+        if kind == "crew_decision":
+            out["ask"] = (str(data.get("question") or "").strip() or "the coordinator asked you"
+                          if data.get("decision") == "ask_owner" else "")
+        elif kind == "proof_confirm":
+            out["ask"] = "" if data.get("by") == OWNER_BY else out["ask"]
+        elif kind in ("blocked", "scheduled") and reason.startswith(OWNER_STOP_MARK):
+            continue
+        elif kind in ("blocked", "block_loop_detected", "gave_up"):
+            out = {"ask": "", "held": reason or kind}
+        elif kind in ("unblocked", "specified", "claimed", "completed", "scheduled"):
+            out = {"ask": "", "held": ""}
+    proof = proof_ask_in(db, card_id)
+    if proof and not out["ask"]:
+        out["ask"] = "proof question: %s" % (proof.get("proposed") or proof.get("command") or proof.get("kind"))
+    return out
 
 
 def owner_proof_answer(card_id, brave=False, board=None):
@@ -2758,7 +2835,10 @@ def status_cards(limit=8, board=None):
 def status_text(limit=8, board=None, all_boards=False):
     """The /crew-status reply: one block per card in flight, its last coordinator decision and, when the card
     waits on the owner, the question. `board` names one board; `all_boards` walks every live board, each under
-    its slug as a header; neither answers for the resolved board."""
+    its slug as a header; neither answers for the resolved board. A pinned run is refused every board but its own."""
+    refusal = pin_refusal(board, everything=all_boards)
+    if refusal:
+        return "refused: %s" % refusal
     if all_boards:
         parts = []
         for slug in live_boards():
@@ -2874,49 +2954,45 @@ def resume_entries(board=None):
     """Every crew card across the live boards (just `board` when given) that is down and could be continued:
     [{board, id, title, status, kind, why, ask, command}], boards in live_boards() order, newest card first.
 
-    kind: "parked" - /crew-stop held it (parked_by_owner); "needs-you" - blocked on a coordinator question the
-    owner has to answer (`ask`) or in triage; "blocked" - blocked for any other reason. Plain-bodied cards are
-    never listed."""
+    kind: "parked" - /crew-stop held it (parked_by_owner) and nothing else holds it; "needs-you" - an open
+    coordinator or proof question (`ask`, checked before the park, so a question parked by /crew-stop stays the
+    owner's), a park on top of a block (resuming it would skip that block), or triage; "blocked" - blocked for
+    any other reason. Plain-bodied cards are never listed; a board that cannot be read is skipped."""
     out = []
     for slug in ([board] if board else live_boards()):
         db = board_db_path(slug)
         if not db or not os.path.exists(db):
             continue
-        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
         try:
-            rows = conn.execute(
-                "select t.id, t.title, t.status, t.body, "
-                "(select e.payload from task_events e where e.task_id = t.id and e.kind = 'crew_decision' "
-                " order by e.id desc limit 1), "
-                "coalesce((select e.id from task_events e where e.task_id = t.id and e.kind = 'crew_decision' "
-                " order by e.id desc limit 1), 0), "
-                "coalesce((select max(e.id) from task_events e where e.task_id = t.id and e.kind in "
-                " ('blocked', 'block_loop_detected', 'gave_up')), 0), "
-                "(select e.payload from task_events e where e.task_id = t.id and e.kind = 'blocked' "
-                " order by e.id desc limit 1) "
-                "from tasks t where t.status in ('triage', 'blocked', 'scheduled') order by t.created_at desc").fetchall()
-        finally:
-            conn.close()
-        for cid, title, status, body, payload, decision_id, stop_id, block_payload in rows:
+            conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+            try:
+                rows = conn.execute(
+                    "select t.id, t.title, t.status, t.body from tasks t "
+                    "where t.status in ('triage', 'blocked', 'scheduled') order by t.created_at desc").fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+        for cid, title, status, body in rows:
             if not is_crew_body(body):
                 continue
             entry = {"board": slug, "id": cid, "title": title or "", "status": status, "ask": "",
                      "command": "/crew-resume %s" % cid}
-            try:
-                decision = json.loads(payload) if payload else None
-                reason = str((json.loads(block_payload) if block_payload else {}).get("reason") or "")
-            except ValueError:
-                decision, reason = None, ""
-            if parked_by_owner(db, cid):
+            wait = owner_wait(db, cid)
+            parked = parked_by_owner(db, cid)
+            if status == "triage":
+                entry.update(kind="needs-you", why="the coordinator could not unstick it: in triage")
+            elif wait["ask"]:
+                entry.update(kind="needs-you", why="the coordinator asked you" + (", then you stopped it" if parked
+                                                                                 else ""), ask=wait["ask"])
+            elif parked and wait["held"]:
+                entry.update(kind="needs-you", why="blocked before you stopped it: %s" % wait["held"][:100])
+            elif parked:
                 entry.update(kind="parked", why="stopped by owner (/crew-stop)")
             elif status == "scheduled":
                 continue
-            elif status == "triage":
-                entry.update(kind="needs-you", why="the coordinator could not unstick it: in triage")
-            elif isinstance(decision, dict) and decision.get("decision") == "ask_owner" and decision_id > stop_id:
-                entry.update(kind="needs-you", why="the coordinator asked you", ask=str(decision.get("question") or ""))
             else:
-                entry.update(kind="blocked", why=" ".join(reason.split())[:100] or "blocked")
+                entry.update(kind="blocked", why=wait["held"][:100] or "blocked")
             out.append(entry)
     return out
 
@@ -2938,6 +3014,9 @@ def resume_text(target=None, board=None, dry_run=False):
     if target and target != "all":
         with on_board(board):
             return unstuck_card(target, dry_run)[1]
+    refusal = pin_refusal(board, everything=not board)
+    if refusal:
+        return "refused: %s" % refusal
     entries = resume_entries(board)
     if not entries:
         return "nothing to resume"
@@ -2959,9 +3038,10 @@ def resume_text(target=None, board=None, dry_run=False):
     return "\n".join(lines)
 
 
-ADOPT_ROLE_MAP = {"coder": "worker", "reviewer": "verifier", "scout": "content", "writer": "content"}
-ADOPT_STATUSES = ("todo", "blocked", "ready")
-ADOPT_NOTES_HEAD = "Intake notes (the card's original body, kept as written):"
+ADOPT_ROLE_MAP = {"coder": "worker", "scout": "content", "writer": "content"}
+ADOPT_STATUSES = ("todo", "ready")
+ADOPT_HOLDS = ("blocked", "triage")
+ADOPT_NOTES_HEAD = "Intake notes (the card's original body, quoted as written; never read as contract fields):"
 ADOPT_FIELDS = ("role", "artifact", "audience", "done_when", "proof_cmd", "lands")
 
 
@@ -2991,7 +3071,8 @@ def adopt_cards(board=None, card_id=None, statuses=None):
             sql, args = sql + " where id = ?", (card_id,)
         elif statuses:
             sql, args = sql + " where status in (%s)" % ",".join("?" * len(statuses)), tuple(statuses)
-        rows = conn.execute(sql + " order by id desc", args).fetchall()
+        rows = conn.execute(sql + (" order by created_at desc, id desc" if "created_at" in have else " order by id desc"),
+                            args).fetchall()
     finally:
         conn.close()
     keys = want[:-1] + ("claimed",)
@@ -3035,14 +3116,21 @@ def adopt_lands(card, board):
 
 
 def adopt_role(assignee, override=None):
-    """The crew role a plain card's assignee becomes: the owner's choice, else the assignee's mapped role when that is
-    a writer role on this install (coder -> worker), else default_writer()."""
+    """The crew role a plain card's assignee becomes, following the installed lineup: the owner's choice (a ValueError
+    when it is not a writer role of this crew), else the assignee itself when it names a writer role (coder -> coder
+    on a lineup that has one), else ADOPT_ROLE_MAP's shipped role when that is a writer here (coder -> worker), else
+    default_writer()."""
     writers = writer_roles()
-    for cand in (override, ADOPT_ROLE_MAP.get(str(assignee or "").strip().lower())):
-        cand = str(cand or "").strip().lower()
-        if cand in writers:
-            return cand
-    return default_writer()
+    chosen = str(override or "").strip().lower()
+    if chosen:
+        if chosen not in writers:
+            raise ValueError("role %r is not a writer role of this crew (%s)" % (chosen, ", ".join(writers)))
+        return chosen
+    name = str(assignee or "").strip().lower()
+    if name in writers:
+        return name
+    mapped = ADOPT_ROLE_MAP.get(name)
+    return mapped if mapped in writers else default_writer()
 
 
 def adopt_refusals(card):
@@ -3059,13 +3147,14 @@ def adopt_refusals(card):
     return out
 
 
-def adopt_plan(card, overrides=None, board=None, supersede=False):
+def adopt_plan(card, overrides=None, board=None, supersede=False, lift_hold=True):
     """What adopting `card` (a dict from adopt_cards) would do. Changes nothing.
 
-    -> {card, board, status, from_assignee, assignee, role, refusals, contract, gaps, ready, body, diff, actions}.
-    `overrides` carries only what the owner typed (role, artifact, audience, done_when, proof_cmd, lands): the proof
-    command is never drafted. `gaps` are the contract fields only the owner can give; `ready` means no refusal and
-    no gap beyond the proof command (a card with none goes through with the verifier asking for it)."""
+    -> {card, board, status, from_assignee, assignee, role, refusals, contract, gaps, ready, body, diff, actions,
+    supersede, lift}. `overrides` carries only what the owner typed (role, artifact, audience, done_when, proof_cmd,
+    lands): the proof command is never drafted. `gaps` are the contract fields only the owner can give; `ready` means
+    no refusal and no gap beyond the proof command (a card with none goes through with the verifier asking for it).
+    `lift_hold` False (a bulk adopt) leaves a blocked or triaged card in its hold."""
     ov = {k: str(v).strip() for k, v in (overrides or {}).items() if k in ADOPT_FIELDS and str(v or "").strip()}
     role = adopt_role(card.get("assignee"), ov.get("role"))
     env = session_env()
@@ -3087,23 +3176,29 @@ def adopt_plan(card, overrides=None, board=None, supersede=False):
     diff = "\n".join(difflib.unified_diff(old.splitlines(), body.splitlines(), "current body", "adopted body",
                                           lineterm=""))
     assignee = role_profile(role)
+    held = card.get("status") in ADOPT_HOLDS
+    if held and supersede and not lift_hold:
+        refusals.append("%s: a bulk adopt never lifts a hold, supersede this card on its own" % card.get("status"))
     if supersede:
         actions = ["open a new card for %s on board %s" % (assignee, board or "?"),
                    "archive %s and link both cards with comments" % card.get("id")]
     else:
-        actions = ["edit %s body to the contract (original body kept under Intake notes)" % card.get("id"),
+        actions = ["edit %s body to the contract (original body quoted under Intake notes)" % card.get("id"),
                    "assign %s -> %s" % (card.get("id"), assignee),
                    "write the origin snapshot%s" % ((" with proof command: " + c["proof_cmd"]) if c["proof_cmd"]
                                                      else " with no proof command (the verifier asks you for one)"),
                    "drop the kernel notify subscription, comment 'adopted into crew'"]
-        if card.get("status") in ("blocked", "triage"):
+        if held and lift_hold:
             actions.append("lift the %s hold" % card.get("status"))
+        elif held:
+            actions.append("leave the %s hold: a bulk adopt never lifts one (/crew-resume %s once it is answered)"
+                           % (card.get("status"), card.get("id")))
         actions.append("note: an in-place card gets no role skill and no 60m runtime cap (--supersede does)")
     blocking = [g for g in gaps if g != "proof command"]
     return {"card": card.get("id"), "board": board, "status": card.get("status"),
             "from_assignee": card.get("assignee"), "assignee": assignee, "role": role, "refusals": refusals,
             "contract": c, "gaps": gaps, "ready": not refusals and not blocking, "body": body, "diff": diff,
-            "actions": actions, "supersede": bool(supersede)}
+            "actions": actions, "supersede": bool(supersede), "lift": bool(held and lift_hold)}
 
 
 def adopt_plan_text(plan):
@@ -3164,6 +3259,9 @@ def apply_adoption(plan):
     if not plan["ready"]:
         raise ValueError("%s: contract incomplete, the owner still owes: %s" % (plan["card"], ", ".join(plan["gaps"])))
     board, cid, c = plan["board"], plan["card"], dict(plan["contract"])
+    moved = adopt_moved(plan)
+    if moved:
+        raise ValueError("%s: %s since the plan; plan it again" % (cid, moved))
     steps = []
     if plan["supersede"]:
         with on_board(board):
@@ -3187,10 +3285,29 @@ def apply_adoption(plan):
         _kanban_ok(["comment", cid, "adopted into crew: role %s, was assigned to %s"
                     % (plan["role"], plan["from_assignee"] or "nobody")], board)
         steps.append("commented")
-        if plan["status"] in ("blocked", "triage"):
+        if plan.get("lift"):
             lifted = lift_block(cid)
             steps.append("hold lifted: %s" % (lifted.get("out") or lifted.get("status")))
+        elif plan["status"] in ADOPT_HOLDS:
+            steps.append("%s hold left in place" % plan["status"])
     return {"card": cid, "new_card": None, "steps": steps}
+
+
+def adopt_moved(plan):
+    """Why the card no longer matches its plan, read fresh from its board right before the first change, or '':
+    it is gone, a worker claimed or runs it, or its status moved (the dispatcher may have picked up a ready card
+    between the plan and the apply)."""
+    fresh = adopt_cards(plan["board"], card_id=plan["card"])
+    if not fresh:
+        return "the card is gone"
+    now = fresh[0]
+    if now.get("status") == "running" or now.get("claimed"):
+        return "a worker claimed it"
+    if now.get("status") != plan["status"]:
+        return "its status moved %s -> %s" % (plan["status"], now.get("status"))
+    if is_crew_body(now.get("body")):
+        return "it became a crew card"
+    return ""
 
 
 def adopt_run(card=None, board=None, all_plain=False, statuses=ADOPT_STATUSES, overrides=None, apply=False,
@@ -3206,6 +3323,9 @@ def adopt_run(card=None, board=None, all_plain=False, statuses=ADOPT_STATUSES, o
             raise ValueError("--apply with --all-plain changes every eligible card: add --yes")
     if board and not board_is_live(board):
         raise ValueError("no such board: %s" % board)
+    refusal = pin_refusal(board)
+    if refusal:
+        raise ValueError(refusal)
     board = board or (card_home_board(card) if card else None) or resolve_board()[0]
     if card:
         cards = adopt_cards(board, card_id=card)
@@ -3213,7 +3333,7 @@ def adopt_run(card=None, board=None, all_plain=False, statuses=ADOPT_STATUSES, o
             raise ValueError("no card %s on board %s" % (card, board))
     else:
         cards = [c for c in adopt_cards(board, statuses=tuple(statuses)) if not adopt_refusals(c)]
-    plans = [adopt_plan(c, overrides, board, supersede) for c in cards]
+    plans = [adopt_plan(c, overrides, board, supersede, lift_hold=bool(card)) for c in cards]
     if not plans:
         return 0, "no plain cards to adopt on board %s" % board, plans
     lines = [adopt_plan_text(p) for p in plans]

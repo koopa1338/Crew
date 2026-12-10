@@ -64,7 +64,7 @@ import crew_proc  # noqa: E402
 # The board this acts on: the same resolution the rest of the crew uses (crew_card.kanban_db: a pinned
 # HERMES_KANBAN_DB / KANBAN_DB, else the board under this HERMES_HOME). A hard-coded ~/.hermes/kanban.db ignored
 # a routed profile and a non-default board, so stop could park cards on the wrong one.
-KANBAN_DB = (crew_card.kanban_db() or os.environ.get("KANBAN_DB") or os.environ.get("HERMES_KANBAN_DB")
+KANBAN_DB = (crew_card.safe_kanban_db() or os.environ.get("KANBAN_DB") or os.environ.get("HERMES_KANBAN_DB")
              or os.path.join(crew_card.base_home(), "kanban.db"))
 # A card in one of these is still somebody's work in progress; done and archived are not.
 OPEN_STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "review")
@@ -84,15 +84,24 @@ def on_db(db):
 
 
 def db_of(card_id):
-    """The kanban.db holding `card_id`: the resolved board first, else whichever live board has it, else None."""
-    if os.path.exists(KANBAN_DB) and crew_card._db_holds_card(KANBAN_DB, card_id):
+    """The kanban.db holding `card_id`: the resolved board first, else whichever live board has it, else None.
+    A pinned run (HERMES_KANBAN_DB / KANBAN_DB) and a dispatched one (HERMES_KANBAN_TASK) never search past
+    their own board, as crew_card.card_home_board does not."""
+    here = os.path.exists(KANBAN_DB) and crew_card._db_holds_card(KANBAN_DB, card_id)
+    if here:
         return KANBAN_DB
+    if crew_card.kanban_pin() or os.environ.get("HERMES_KANBAN_TASK"):
+        return None
     slug = crew_card.find_card_board(card_id)
     return crew_card.board_db_path(slug) if slug else None
 
 
 def scope_dbs(board, everything):
-    """The boards a park-everything run covers: all live ones, the named one, or the resolved one."""
+    """The boards a park-everything run covers: all live ones, the named one, or the resolved one. A pinned run
+    is refused every board but its own (ValueError)."""
+    refusal = crew_card.pin_refusal(board, everything)
+    if refusal:
+        raise ValueError(refusal)
     if everything:
         return [crew_card.board_db_path(s) for s in crew_card.live_boards()] or [KANBAN_DB]
     if board:
@@ -422,7 +431,10 @@ def run(argv=None):
         if not targets:
             return 3, "no such card: %s" % args.card
     else:
-        dbs = scope_dbs(args.board, args.all)
+        try:
+            dbs = scope_dbs(args.board, args.all)
+        except ValueError as exc:
+            return 2, "refused: %s" % exc
         if not dbs:
             return 2, "no such board: %s" % args.board
         if not any(os.path.exists(d) for d in dbs):

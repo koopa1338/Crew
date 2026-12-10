@@ -98,6 +98,14 @@ class ContractGapsTests(unittest.TestCase):
     COMPLETE = {"role": "worker", "goal": "g", "artifact": "a", "lands": "l",
                 "audience": "For MarketingTeam", "done_when": "d", "proof_cmd": "p"}
 
+    def setUp(self):
+        home = tempfile.mkdtemp(prefix="crew-contract-gaps-")
+        self.addCleanup(shutil.rmtree, home, True)
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": home})
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertEqual(("worker", "content"), crew_card.writer_roles())
+
     def test_a_complete_worker_card_has_no_gaps(self):
         self.assertEqual([], crew_card.contract_gaps(self.COMPLETE))
 
