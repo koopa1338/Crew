@@ -91,7 +91,32 @@ def _hermes():
         if src and os.path.isdir(src) and src not in sys.path:
             sys.path.append(src)
     _venv_deps()
-    import tools.approval_detection  # noqa: F401
+    approval_module("detection")
+
+
+# Hermes moved its approval gate out of tools/ into the approval/ package (tools.approval -> approval.gate,
+# tools.approval_detection -> approval.detection.patterns, tools.approval_floors -> approval.floors, ...). The old
+# names only resolve once hermes_agent.compat is installed, which a bare interpreter running these scripts never
+# does, so each module is asked for by its new name first and its old one second (older Hermes, >= 0.21.5).
+APPROVAL_MODULES = {
+    "detection": ("approval.detection.patterns", "tools.approval_detection"),
+    "gate": ("approval.gate", "tools.approval"),
+    "floors": ("approval.floors", "tools.approval_floors"),
+    "context": ("approval.context", "tools.approval_context"),
+}
+
+
+def approval_module(key):
+    """The Hermes approval module `key` (see APPROVAL_MODULES) under whichever name this Hermes has it."""
+    import importlib
+    names = APPROVAL_MODULES[key]
+    for name in names[:-1]:
+        try:
+            return importlib.import_module(name)
+        except ModuleNotFoundError as exc:
+            if exc.name and not name.startswith(exc.name):
+                raise                      # a dependency of the module is missing, not the module's new name
+    return importlib.import_module(names[-1])
 
 
 def _venv_deps():
@@ -148,9 +173,8 @@ def proof_env(extra=None):
 def _permanently_approved(key, cmd):
     """Hermes's own 'always allow this' answer for a flagged pattern; unknown -> not approved."""
     try:
-        from tools.approval import _is_permanently_approved
-        from tools.approval_floors import _command_matches_permanent_allowlist
-        return bool(_is_permanently_approved(key) or _command_matches_permanent_allowlist(cmd))
+        gate, floors = approval_module("gate"), approval_module("floors")
+        return bool(gate._is_permanently_approved(key) or floors._command_matches_permanent_allowlist(cmd))
     except Exception:  # noqa: BLE001
         return False
 
@@ -168,8 +192,9 @@ def _tirith_block(cmd):
     try:
         verdict = check_command_security(cmd)
     except Exception:  # noqa: BLE001
-        from tools.approval_context import _tirith_fail_open
-        return "" if _tirith_fail_open() else "the tirith scanner is unavailable and security.tirith_fail_open is false"
+        context = approval_module("context")
+        fail_open = getattr(context, "_tirith_fail_open", None)
+        return "" if fail_open is None or fail_open() else "the tirith scanner is unavailable and security.tirith_fail_open is false"
     if verdict.get("action") in ("block", "warn"):
         return "tirith: %s" % (verdict.get("summary") or verdict.get("action"))
     return ""
@@ -185,8 +210,9 @@ def check_proof(cmd, mode="safe"):
     never the hardline and deny floors."""
     try:
         _hermes()
-        from tools.approval_detection import detect_dangerous_command, detect_hardline_command
-        from tools.approval_floors import _match_user_deny_rule
+        detection, floors = approval_module("detection"), approval_module("floors")
+        detect_dangerous_command, detect_hardline_command = detection.detect_dangerous_command, detection.detect_hardline_command
+        _match_user_deny_rule = floors._match_user_deny_rule
     except Exception as exc:  # noqa: BLE001
         return False, "Hermes's safety checks could not be loaded (%s: %s), so the proof does not run" % (
             type(exc).__name__, exc)

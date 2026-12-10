@@ -138,8 +138,8 @@ def step_guard(c):
     bare = __import__("importlib.util").util.find_spec("hermes_cli") is None
     say("    bare interpreter (no hermes_cli of its own): %s" % bare)
     c.safety._hermes()
-    import tools.approval_detection as ad
-    check(norm(ad.__file__).startswith(norm(c.agent)), "tools.approval_detection imported from %s" % ad.__file__)
+    ad = c.safety.approval_module("detection")
+    check(norm(ad.__file__).startswith(norm(c.agent)), "Hermes's approval detection imported from %s" % ad.__file__)
     ok, why = c.safety.check_proof("echo hi", "safe")
     check(ok, "a plain command passes the guard")
     ok, why = c.safety.check_proof("rm -rf /", "brave")

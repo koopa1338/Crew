@@ -106,7 +106,7 @@ class RunnerTests(SafetyCase):
         self.assertEqual(124, crew_safety.run_proof("sleep 5", None, 1, "safe").rc)
 
     def test_a_user_deny_rule_blocks_even_in_brave_mode(self):
-        with mock.patch("tools.approval_context._get_approval_config", return_value={"deny": ["echo secret*"]}):
+        with mock.patch.object(crew_safety.approval_module("context"), "_get_approval_config", return_value={"deny": ["echo secret*"]}):
             ok, why = crew_safety.check_proof("echo secret-stuff", "brave")
         self.assertFalse(ok)
         self.assertIn("approvals.deny", why)
