@@ -259,7 +259,10 @@ intake: point the owner at these.
 `apply` it prints the contract it would write and the fields only the owner can give (Artifact, For, Done when, the
 proof command); `/crew-adopt <card> artifact=... for=... done-when=... proof-cmd=... apply` carries it out, owner
 only. Never apply it yourself and never invent a proof command: it comes from the owner's `proof-cmd=` or stays
-empty so the verifier asks. `--board B --all-plain` plans every eligible card; its `apply` needs `yes`.
+empty so the verifier asks. `--board B --all-plain` plans every eligible card; its `apply` needs `yes`. For a whole board use
+`--emit-fields FILE` (plan only) to write a per-card JSON-lines file, have the owner fill artifact/for/done_when
+(and optionally proof_cmd), then `--fields-file FILE apply yes`: incomplete cards are reported `needs you` and left
+alone, and one shared done-when/artifact for many cards is refused. Never fill the file's proof_cmd yourself.
 
 ## Never
 

@@ -118,7 +118,13 @@ that the plugin loads and registers; it reports nothing about roles, crons or pr
                            keeps its id, links and worktree but gets no role skill and no 60m runtime cap (the kernel has
                            no setter); `supersede` opens a new crew card on the same board instead and archives the old
                            one, each commented with the other's id. `--all-plain` plans every eligible plain card; its
-                           `apply` also needs `yes`. `crew_card.py adopt --card ID [--board B] [--role R --artifact X --for Y
+                           `apply` also needs `yes`. A whole board: `--all-plain --emit-fields FILE` (plan
+                           only) writes one JSON line per eligible card (`id title status assignee role lands` filled,
+                           `artifact for done_when proof_cmd` empty); the owner fills them in and `--all-plain --fields-file
+                           FILE --apply --yes` adopts the cards whose line is complete and reports the rest as `needs you`
+                           (a file id that is no eligible card is reported too). The file is read as data, never run;
+                           `proof_cmd` only comes from it or from `proof-cmd=`. A bulk apply refuses one shared
+                           `artifact`/`done-when` across several cards. `crew_card.py adopt --card ID [--board B] [--role R --artifact X --for Y
                            --done-when Z --proof-cmd C] [--apply] [--supersede] [--json]` is the same
 - `/crew-graph <card id|latest> [--watch N | --html [NAME]]`  one card's flow graph (layered box
                            nodes); `--watch N` renders two frames N seconds apart, `--html [NAME]` writes

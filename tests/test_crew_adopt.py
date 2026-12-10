@@ -497,7 +497,8 @@ class SurfaceTests(AdoptCase):
         self.plain(self.alpha_db, "t_p", workspace_path="/srv/login")
         base = dict(cmd="adopt", board="alpha", card="t_p", all_plain=False, status="todo,blocked,ready", role=None,
                     artifact=FIELDS["artifact"], lands=None, done_when=FIELDS["done_when"],
-                    proof_cmd=FIELDS["proof_cmd"], apply=False, yes=False, supersede=False, json=True)
+                    proof_cmd=FIELDS["proof_cmd"], apply=False, yes=False, supersede=False, json=True,
+                    emit_fields=None, fields_file=None)
         ns = argparse.Namespace(**base)
         setattr(ns, "for", FIELDS["audience"])
         before = self.rows(self.alpha_db)

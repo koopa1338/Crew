@@ -296,7 +296,7 @@ def _cmd_adopt(rest=""):
     tool = _card_tool()
     if tool is None:
         return "crew_card.py not found - run install.py --check"
-    usage = ("Usage: /crew-adopt <card id | --board SLUG --all-plain [--status todo,ready]> "
+    usage = ("Usage: /crew-adopt <card id | --board SLUG --all-plain [--status todo,ready] [--emit-fields FILE] [--fields-file FILE]> "
              "[role=R] [artifact=X] [for=Y] [done-when=Z] [proof-cmd=C] [lands=P] [supersede] [apply] [yes]")
     try:
         words = shlex.split(rest or "")
@@ -304,14 +304,15 @@ def _cmd_adopt(rest=""):
         return "%s\n(%s)" % (usage, exc)
     fields = {"role": "role", "artifact": "artifact", "for": "audience", "done-when": "done_when",
               "proof-cmd": "proof_cmd", "lands": "lands"}
-    opts = {"card": None, "board": None, "all_plain": False, "apply": False, "supersede": False, "yes": False}
+    opts = {"card": None, "board": None, "all_plain": False, "apply": False, "supersede": False, "yes": False,
+            "emit_fields": None, "fields_file": None}
     statuses, overrides, i = list(tool.ADOPT_STATUSES), {}, 0
     while i < len(words):
         w = words[i]
         key, eq, val = w.partition("=")
-        if w in ("--board", "--status") and i + 1 < len(words):
-            if w == "--board":
-                opts["board"] = words[i + 1]
+        if w in ("--board", "--status", "--emit-fields", "--fields-file") and i + 1 < len(words):
+            if w != "--status":
+                opts[w[2:].replace("-", "_")] = words[i + 1]
             else:
                 statuses = [s for s in words[i + 1].split(",") if s]
             i += 1

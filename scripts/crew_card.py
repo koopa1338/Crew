@@ -3310,9 +3310,56 @@ def adopt_moved(plan):
     return ""
 
 
+ADOPT_FILE_KEYS = {"artifact": "artifact", "for": "audience", "done_when": "done_when", "proof_cmd": "proof_cmd",
+                   "role": "role", "lands": "lands"}
+
+
+def adopt_emit_fields(path, cards, plans):
+    """Write the per-card fields file (JSON lines, one object per card) the owner fills in; read as data later."""
+    with open(path, "w", encoding="utf-8") as fh:
+        for card, plan in zip(cards, plans):
+            row = {"id": card["id"], "title": card.get("title") or "", "status": card.get("status") or "",
+                   "assignee": card.get("assignee") or "", "role": plan["role"], "lands": plan["contract"]["lands"],
+                   "artifact": "", "for": "", "done_when": "", "proof_cmd": ""}
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def adopt_read_fields(path):
+    """The fields file as data: {card id: overrides keyed like adopt_plan's}. Nothing in it is executed or evaluated;
+    a line that is not a JSON object with a string id, or a non-string value, is a ValueError naming the line."""
+    out = {}
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError("%s line %d: not JSON (%s)" % (path, n, exc)) from exc
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
+                raise ValueError("%s line %d: expected an object with a string id" % (path, n))
+            ov = {}
+            for key, name in ADOPT_FILE_KEYS.items():
+                val = row.get(key, "")
+                if not isinstance(val, str):
+                    raise ValueError("%s line %d: %s must be a string" % (path, n, key))
+                if val.strip():
+                    ov[name] = val.strip()
+            out[row["id"].strip()] = ov
+    return out
+
+
 def adopt_run(card=None, board=None, all_plain=False, statuses=ADOPT_STATUSES, overrides=None, apply=False,
-              supersede=False, yes=False):
-    """The /crew-adopt command: (rc, text, plans). Plan only unless `apply`; a bulk apply also needs `yes`."""
+              supersede=False, yes=False, emit_fields=None, fields_file=None):
+    """The /crew-adopt command: (rc, text, plans). Plan only unless `apply`; a bulk apply also needs `yes`.
+
+    `emit_fields` (--all-plain, plan only) writes the per-card fields file; `fields_file` reads per-card overrides
+    from it (they win over the flags): a card whose line still lacks artifact, for or done_when is reported as
+    needing the owner and left alone. A bulk apply refuses one shared artifact or done_when for several cards."""
+    if emit_fields and (not all_plain or apply or fields_file):
+        raise ValueError("--emit-fields is plan only and needs --all-plain (no --apply, no --fields-file)")
+    if fields_file and not all_plain:
+        raise ValueError("--fields-file needs --all-plain")
     if bool(card) == bool(all_plain):
         raise ValueError("name one card (--card ID) or --all-plain")
     if apply:
@@ -3333,13 +3380,33 @@ def adopt_run(card=None, board=None, all_plain=False, statuses=ADOPT_STATUSES, o
             raise ValueError("no card %s on board %s" % (card, board))
     else:
         cards = [c for c in adopt_cards(board, statuses=tuple(statuses)) if not adopt_refusals(c)]
-    plans = [adopt_plan(c, overrides, board, supersede, lift_hold=bool(card)) for c in cards]
-    if not plans:
+    shared = {k for k, v in (overrides or {}).items() if k in ("artifact", "done_when") and str(v or "").strip()}
+    if apply and all_plain and len(cards) > 1 and shared:
+        raise ValueError("one shared %s cannot go on %d cards: put each card's own in --fields-file "
+                         "(--emit-fields writes it)" % (" / ".join(sorted(shared)).replace("_", "-"), len(cards)))
+    per_card = adopt_read_fields(fields_file) if fields_file else {}
+    plans = [adopt_plan(c, {**(overrides or {}), **per_card.get(c["id"], {})}, board, supersede, lift_hold=bool(card))
+             for c in cards]
+    if emit_fields:
+        adopt_emit_fields(emit_fields, cards, plans)
+        return 0, ("wrote %d card(s) to %s: fill artifact, for, done_when (proof_cmd is optional), then run with "
+                   "--fields-file; nothing was changed" % (len(plans), emit_fields)), plans
+    if not plans and not per_card:
         return 0, "no plain cards to adopt on board %s" % board, plans
     lines = [adopt_plan_text(p) for p in plans]
     rc = 0
+    if fields_file:
+        known = {c["id"] for c in cards}
+        for cid in per_card:
+            if cid not in known:
+                lines.append("unknown id in %s: %s is not an eligible plain card on board %s" % (fields_file, cid, board))
+                rc = 4
     if apply:
         for p in plans:
+            blocking = [g for g in p["gaps"] if g != "proof command"]
+            if fields_file and not p["refusals"] and blocking:
+                lines.append("needs you: %s not adopted, still empty: %s" % (p["card"], ", ".join(blocking)))
+                continue
             try:
                 done = apply_adoption(p)
                 lines.append("adopted %s%s: %s" % (done["card"], (" -> " + done["new_card"]) if done["new_card"] else "",
@@ -3470,7 +3537,8 @@ def cmd_adopt(args):
                  "done_when": args.done_when, "proof_cmd": args.proof_cmd, "lands": args.lands}
     rc, text, plans = adopt_run(card=args.card, board=args.board, all_plain=args.all_plain,
                                 statuses=[s.strip() for s in args.status.split(",") if s.strip()],
-                                overrides=overrides, apply=args.apply, supersede=args.supersede, yes=args.yes)
+                                overrides=overrides, apply=args.apply, supersede=args.supersede, yes=args.yes,
+                                emit_fields=args.emit_fields, fields_file=args.fields_file)
     if args.json:
         print(json.dumps({"plans": [{k: v for k, v in p.items() if k != "diff"} for p in plans],
                           "applied": bool(args.apply and rc == 0), "report": text}, indent=1))
@@ -3623,6 +3691,10 @@ def main():
     ad.add_argument("--status", default=",".join(ADOPT_STATUSES), help="with --all-plain: statuses to take")
     for name in ("role", "artifact", "for", "done-when", "proof-cmd", "lands"):
         ad.add_argument("--" + name, default=None)
+    ad.add_argument("--emit-fields", default=None, metavar="FILE", help="with --all-plain (plan only): write one "
+                    "JSON line per eligible card for the owner to fill in")
+    ad.add_argument("--fields-file", default=None, metavar="FILE", help="with --all-plain: per-card artifact, for, "
+                    "done_when, proof_cmd, role, lands from that file; cards with an empty required field are not adopted")
     ad.add_argument("--apply", action="store_true")
     ad.add_argument("--yes", action="store_true")
     ad.add_argument("--supersede", action="store_true")
