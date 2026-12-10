@@ -9,6 +9,7 @@ The owner's surface is five entries:
   /crew-status [--board B | --all]  the cards in flight on this folder's board (or one board, or every board
                           under its name), each with the coordinator's last decision and, when a card
                           waits on the owner, its one question.
+  /crew-usage             the shared provider allowance meters and the usage governor's OK / WARN / HOLD level.
   /crew-boards            every board: its Hermes project, crew cards by status, plain cards, and which
                           board this folder lands on.
   /crew-graph <card>      one card's flow graph: terminal box graph, two frames apart (--watch), or an
@@ -74,7 +75,7 @@ def _default_home():
 HOME = os.environ.get("HERMES_HOME") or _default_home()
 HERE = os.path.dirname(os.path.abspath(__file__))
 USAGE = ("Usage: /crew <what you want>  (intake, asks its questions) | /crew-status [--board SLUG | --all] | /crew-boards"
-         " | /crew-graph <card id|latest> [--watch N | --html [PATH]] | /crew-stop [<card id>] [--archive] [--dry-run]"
+         " | /crew-usage | /crew-graph <card id|latest> [--watch N | --html [PATH]] | /crew-stop [<card id>] [--archive] [--dry-run]"
          " | /crew-resume [<card id>|all] [--board SLUG] [--dry-run] | /crew-adopt <card id|--board SLUG --all-plain>"
          " [field=value ...] [apply] | /crew-unstuck <card id>"
          " | /crew-diagnose [state]  (read-only)")
@@ -112,6 +113,10 @@ COMMANDS = [
      "The crew's writer roles: no argument shows the lineup and the ones available, use NAME switches in the "
      "background, uninstall NAME removes its role profiles (the lineup file stays)"),
 ]
+
+# Kept beside the historical COMMANDS table so existing menu-order consumers do not silently change. register() adds
+# this read-only command explicitly; a later installer menu change can opt into it without changing the governor.
+USAGE_COMMAND = ("crew-usage", "usage", "", "Shared provider allowance meters and the governor level (read-only)")
 
 
 def _hermes_bin():
@@ -252,6 +257,18 @@ def _cmd_status(rest=""):
         return tool.status_text(board=board, all_boards=all_boards)
     except Exception as exc:  # noqa: BLE001 - a status read must never break the chat turn
         return "crew-status failed: %s" % exc
+
+
+def _cmd_usage(rest=""):
+    if (rest or "").strip():
+        return "Usage: /crew-usage"
+    tool = _usage_tool()
+    if tool is None:
+        return "crew_usage.py not found - run install.py --check"
+    try:
+        return tool.command_text()
+    except Exception:  # noqa: BLE001 - the usage command is read-only and fails open
+        return "usage: unavailable (meter read failed; fail open), level OK"
 
 
 def _cmd_boards(rest=""):
@@ -463,7 +480,7 @@ def _option_handler(action):
     """One slash command per option: the name carries the option, the text after it is its args."""
     run = {"status": _cmd_status, "overview": _cmd_boards, "graph": _cmd_graph, "unstuck": _cmd_unstuck, "resume": _cmd_resume, "adopt": _cmd_adopt,
            "stop": lambda rest: _cmd_maintenance("stop", rest), "safety": _cmd_safety,
-           "proof": _cmd_proof, "lineup": _cmd_lineup}[action]
+           "proof": _cmd_proof, "lineup": _cmd_lineup, "usage": _cmd_usage}[action]
 
     def handler(raw_args):
         return run((raw_args or "").strip())
@@ -2151,6 +2168,28 @@ def crew_diagnose_preload(user_message=None, **_kw):
 # and the coordinator acts on it in place (hermes_cli/plugins.py, hermes_cli/kanban_db.py _fire_dispatch_tick_hook).
 
 _COORDINATOR_MOD = None
+_USAGE_TOOL = None
+
+
+def _usage_tool():
+    """The long-lived monitor/governor module: its 60-second cache survives across dispatcher ticks."""
+    global _USAGE_TOOL
+    if _USAGE_TOOL is None:
+        _USAGE_TOOL = _load_script("crew_usage.py", "crew_usage_tool")
+    return _USAGE_TOOL
+
+
+def crew_usage_tick(board=None, dry_run=False, outcome=None, **kw):
+    """Hold future ready work before the shared allowance is exhausted; running workers are not interrupted."""
+    if dry_run or outcome == "skipped_locked":
+        return None
+    try:
+        tool = _usage_tool()
+        if tool is not None:
+            return tool.tick(board=board, dry_run=dry_run, outcome=outcome, **kw)
+    except Exception:  # noqa: BLE001 - the governor always fails open
+        pass
+    return None
 
 
 def _coordinator_tool():
@@ -2274,6 +2313,8 @@ def register(ctx):
             description=desc,
             args_hint=hint,
         )
+    name, action, hint, desc = USAGE_COMMAND
+    ctx.register_command(name, handler=_option_handler(action), description=desc, args_hint=hint)
 
 
 
@@ -2285,6 +2326,7 @@ def register(ctx):
     ctx.register_hook("pre_llm_call", crew_intake_preload)
     ctx.register_hook("pre_llm_call", crew_diagnose_preload)
     ctx.register_hook("pre_llm_call", crew_handoff_hook)
+    ctx.register_hook("on_kanban_dispatch_tick", crew_usage_tick)
     ctx.register_hook("on_kanban_dispatch_tick", crew_tick)
     ctx.register_hook("post_tool_call", crew_open_hook)
     ctx.register_hook("post_tool_call", crew_thrash_hook)

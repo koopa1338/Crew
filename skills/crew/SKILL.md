@@ -255,6 +255,12 @@ install koopa1338/Crew`.
 and names the ones that wait on the owner. `--dry-run` changes nothing. Never unblock anything yourself in the
 intake: point the owner at these.
 
+`/crew-usage` is read-only: it shows the shared allowance meters and governor level and changes no card. The intake
+does not stop, park, release or otherwise act on a usage hold itself; the dispatcher-tick governor owns that. A
+`usage-hold until <resetsAt>` or `usage-warn until <resetsAt>` block reason means the governor is holding future
+ready work while running cards finish. Set `crew.usage_governor: off` to disable the governor; never put a credential
+in a card body or intake text.
+
 `/crew-adopt <card>` turns a plain card (free-text body, written before crew) into a crew card in place: with no
 `apply` it prints the contract it would write and the fields only the owner can give (Artifact, For, Done when, the
 proof command); `/crew-adopt <card> artifact=... for=... done-when=... proof-cmd=... apply` carries it out, owner

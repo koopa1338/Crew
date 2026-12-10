@@ -68,9 +68,10 @@ run at any time.
 
 Twelve entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
 command's handler can only return text and cannot start a turn, so a pass that needs the model is a
-skill. `/crew-status`, `/crew-boards`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-adopt`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
+skill. `/crew-status`, `/crew-boards`, `/crew-usage`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-adopt`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
 `/crew-lineup` are plugin commands, deterministic and free of any model call: the option is in the command
-name, so `/help` and the platform command menus list exactly these twelve.
+name, so `/help` and the platform command menus list exactly these twelve (the historical menu table keeps
+`/crew-usage` as an explicitly registered extra).
 Everything else the owner once typed is gone: the coordinator loop heals, retries and asks, and the install
 and role checks are `python3 install.py --check [--profile NAME]` (`hermes plugins doctor crew` only validates
 that the plugin loads and registers; it reports nothing about roles, crons or profile drift).
@@ -91,7 +92,11 @@ that the plugin loads and registers; it reports nothing about roles, crons or pr
                            `--board SLUG`, or on every live board with `--all` (the board slug is the group header); each as
                            Title / ID / status / assignee,
                            the coordinator's last decision, and `Needs you: <question>` when the card
-                           is blocked on an `ask_owner` decision
+                           is blocked on an `ask_owner` decision. A configured usage governor adds one leading
+                           `usage: rolling ...` line; keyless installs keep the status text unchanged
+- `/crew-usage`            read-only shared allowance: rolling, weekly and monthly percent, the overall
+                           OK / WARN / HOLD level, its reason and earliest clearing reset. `crew_card.py usage`
+                           is the same. It never parks, releases or edits a card
 - `/crew-boards`           every live board: slug and display name, the Hermes project bound to it, the crew cards
                            by status next to the plain cards, and the line `this directory -> <board> (<source>)`
                            (source: pin, explicit, project, project-board, current). `crew_card.py boards [--json]`
@@ -176,6 +181,19 @@ stored once). Record: the `crew_lesson` tool (`role`, `text`). Read: the `pre_ll
 `crew_handoff_hook` adds a `<crew-lessons>` block (the role's and `all`) to each card session's first turn;
 `crew_intake_preload` appends the `all` ones to `<crew-facts>`. The `pre_tool_call` guard refuses `skill_manage`
 on any skill under the plugin's `skills/` in every profile. The lessons file itself is data, never shipped (the script is).
+
+### Usage governor
+
+`scripts/crew_usage.py` reads a provider meter through a small adapter (the shipped one is OpenCode Go), caches the
+sanitized answer for about 60 seconds, and fails open on timeout, HTTP error, unreadable JSON or a missing key.
+Rolling and weekly levels use separate settings (`crew.usage_rolling_warn/hold`, `crew.usage_weekly_warn/hold`;
+defaults 70 and 90); monthly is informational. A `rate-limited` meter is HOLD. On the dispatch tick, WARN holds
+ready cards with priority <= 0 and HOLD holds every ready card; running cards are never touched. Holds use the
+kernel block reason `usage-warn until <resetsAt>` or `usage-hold until <resetsAt>` plus a visible governor comment.
+Release happens only while that governor reason is still the newest lifecycle event, so owner questions and
+`/crew-stop` parks are never released by the governor. Endpoint, provider, credential row, cache/timeout and the
+explicit User-Agent are settings (`crew.usage_*`, or a `usage_governor` mapping in roles.json); the credential
+itself remains in Hermes' pool. Set `crew.usage_governor: off` to disable it and release governor-held cards.
 
 ## Boards
 

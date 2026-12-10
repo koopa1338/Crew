@@ -326,7 +326,8 @@ at once. The **Hermes web UI** dashboard tab runs the same app too.
 |---|---|
 | `/crew <ask>` | The intake: asks what is missing, writes the contract, opens the card(s). |
 | *(reply to a crew report)* | Answer the card-ended message crew posts into your chat with "rework it" and the intake runs for a follow-up card, no `/crew` retyped (your next message only, within 30 min). |
-| `/crew-status` | Cards in flight, the coordinator's last decision, any question for you. No model call. |
+| `/crew-status` | Cards in flight, the coordinator's last decision, any question for you, and the shared usage line when a meter is configured. No model call. |
+| `/crew-usage` | The shared provider allowance (rolling, weekly and monthly) and the usage governor's OK / WARN / HOLD level. Read-only; no model call. |
 | `/crew-graph <card\|latest>` | One card's flow graph in the terminal (`--watch N`, `--html`). No model call. |
 | `/crew-stop [<card>]` | Park one card (on any board), or every open crew card on the board (`--board SLUG`, `--all`): worker killed, card held with its history, nothing archived. `--archive <card>` drops one for good. No model call. |
 | `/crew-unstuck <card>` | Put a card the coordinator gave up on, or one you parked with `/crew-stop`, back in the queue (out of triage unchanged, or unblocked). No model call. |
@@ -359,6 +360,19 @@ holds it.
 
 To run this fork instead of the upstream plugin: `hermes plugins install koopa1338/Crew` (origin is
 https://github.com/koopa1338/Crew).
+
+### Usage governor
+
+When a provider has a configured usage meter, Crew slows new dispatch before the shared allowance runs out. At WARN
+it holds ready cards with priority 0 or below; at HOLD it holds every ready card. Running cards are never killed or
+parked. `/crew-status` starts with a line such as `usage: rolling 62% (resets 21:00), weekly 31%, level OK`, and
+`/crew-usage` (or `crew_card.py usage`) shows the meters, level and earliest clearing reset without changing a card.
+A held card carries a `usage-hold until <resetsAt>` or `usage-warn until <resetsAt>` block reason plus a visible
+governor comment; the governor releases only its own holds when the meter clears, the reset passes, or the meter is
+unavailable. Set `crew.usage_governor: off` in the profile config to disable it and release governor-held cards.
+Thresholds, endpoint, provider, credential row and user-agent are settings (`crew.usage_*`, or a `usage_governor` mapping in
+roles.json); the key itself stays in Hermes' credential pool and is never printed. Rollback: set the switch off, or
+revert the feature commit.
 
 ## Lineups: specialised crews
 

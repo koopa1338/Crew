@@ -328,10 +328,14 @@ def park_kind(card_id):
     return next(k for k in PARK_KINDS if k != last)
 
 
-def park_card(card_id, dry):
-    """Park the card with the kernel's own verb for its state. Returns (status word, output)."""
+def park_card(card_id, dry, reason=None):
+    """Park the card with the kernel's own verb for its state. Returns (status word, output).
+
+    `reason` defaults to the owner's /crew-stop mark. The usage governor passes its own mark here, without the worker
+    killing and session closing in stop_card (its targets are ready, never running).
+    """
     status = (q("select status from tasks where id = ?", (card_id,)) or [{"status": "?"}])[0]["status"]
-    reason = crew_card.owner_stop_reason(card_id)
+    reason = reason or crew_card.owner_stop_reason(card_id)
     if crew_card.parked_by_owner(KANBAN_DB, card_id):
         return "already parked", ""
     if status in ("running", "ready"):

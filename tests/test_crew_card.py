@@ -813,6 +813,23 @@ class LedgerSpentTests(CardTestCase):
         self.assertEqual((0, 0), crew_card.ledger_spent("t_bad"))
 
 
+class UsageGovernorTests(unittest.TestCase):
+    """Status must not reach the network or a credential pool in modules that never configured usage."""
+
+    def test_status_stays_silent_without_usage_configuration_or_a_credential(self):
+        import crew_usage
+        calls = []
+
+        def forbidden_opener(*_args, **_kwargs):
+            calls.append(1)
+            raise AssertionError("status read the usage meter")
+
+        monitor = crew_usage.UsageMonitor({}, lambda _p, _c: "", forbidden_opener)
+        with mock.patch.object(crew_usage, "_MONITOR", monitor):
+            self.assertEqual("", crew_usage.status_line())
+        self.assertEqual([], calls)
+
+
 class StatusTests(CardTestCase):
     """/crew-status: the crew cards in flight with the coordinator's last decision and the open question."""
 

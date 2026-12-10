@@ -2579,38 +2579,55 @@ def triage_exit(card_id, body=None, author=None):
         conn.close()
 
 
-# The words /crew-stop writes into the block (or the schedule) it parks a card with. Everything that must leave an
-# owner-stopped card alone (coordinator, heal, notify) recognises the card by them, so there is ONE owner.
+# The words /crew-stop and the usage governor write into the block (or the schedule) that parks a card. Everything
+# that must leave such a card alone (coordinator, heal, notify) recognises the current lifecycle reason, so there is
+# one reader. parked_by_usage distinguishes the governor's holds from an owner's stop when it is time to release them.
 OWNER_STOP_MARK = "stopped by owner (/crew-stop)"
+USAGE_HOLD_MARK = "usage-hold until "
+USAGE_WARN_MARK = "usage-warn until "
+USAGE_PARK_MARKS = (USAGE_HOLD_MARK, USAGE_WARN_MARK)
 
 
 def owner_stop_reason(card_id):
     return "%s - continue with /crew-unstuck %s" % (OWNER_STOP_MARK, card_id)
 
 
-def parked_by_owner(db, card_id):
-    """The id of the event that parked this card when it is parked by /crew-stop right now, else 0.
-
-    Parked = status blocked/scheduled AND the newest lifecycle event is a `blocked`/`scheduled` whose reason is the
-    owner-stop words. An unblock (/crew-unstuck, the kernel's own) is newer than the park, so a continued card
-    reads as not parked at once. Read-only; any error answers 0 (never parked)."""
+def _parked_event(db, card_id, marks):
+    """The newest parking event when its reason starts with one of `marks`, else None. Read-only and fail-closed."""
     try:
         conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
         try:
             st = conn.execute("select status from tasks where id = ?", (card_id,)).fetchone()
             if not st or st[0] not in ("blocked", "scheduled"):
-                return 0
+                return None
             ev = conn.execute("select id, kind, payload from task_events where task_id = ? and kind in "
                               "('blocked','scheduled','unblocked','block_loop_detected','gave_up') "
                               "order by id desc limit 1", (card_id,)).fetchone()
         finally:
             conn.close()
         if not ev or ev[1] not in ("blocked", "scheduled"):
-            return 0
+            return None
         reason = str((json.loads(ev[2] or "{}") or {}).get("reason") or "")
-        return ev[0] if reason.startswith(OWNER_STOP_MARK) else 0
+        mark = next((word for word in marks if reason.startswith(word)), "")
+        return {"event": ev[0], "reason": reason, "mark": mark} if mark else None
     except Exception:  # noqa: BLE001
-        return 0
+        return None
+
+
+def parked_by_owner(db, card_id):
+    """The current park event id for /crew-stop OR a usage-governor hold, else 0.
+
+    The legacy name is retained for callers: their shared rule is that coordinator, heal and notify leave a deliberate
+    park alone. Automatic release must call parked_by_usage instead, so this broader predicate can never release an
+    owner's stop or question. An unblock newer than the park makes both predicates false at once.
+    """
+    parked = _parked_event(db, card_id, (OWNER_STOP_MARK,) + USAGE_PARK_MARKS)
+    return parked["event"] if parked else 0
+
+
+def parked_by_usage(db, card_id):
+    """{event, reason, mark} only while the newest lifecycle event is the usage governor's own park, else None."""
+    return _parked_event(db, card_id, USAGE_PARK_MARKS)
 
 
 def lift_block(card_id, profile=None, body=None):
@@ -2832,6 +2849,16 @@ def status_cards(limit=8, board=None):
     return cards[:limit], len(cards)
 
 
+def _status_with_usage(text):
+    """Prefix the shared allowance when this install has a configured governor or a usable credential."""
+    try:
+        import crew_usage
+        line = crew_usage.status_line()
+    except Exception:  # noqa: BLE001 - usage visibility must never break card status
+        line = ""
+    return (line + "\n" + text) if line else text
+
+
 def status_text(limit=8, board=None, all_boards=False):
     """The /crew-status reply: one block per card in flight, its last coordinator decision and, when the card
     waits on the owner, the question. `board` names one board; `all_boards` walks every live board, each under
@@ -2844,13 +2871,13 @@ def status_text(limit=8, board=None, all_boards=False):
         for slug in live_boards():
             got = status_cards(limit, slug)
             parts.append("== %s ==\n%s" % (slug, _status_blocks(got) if got and got[1] else "no cards in flight"))
-        return "\n\n".join(parts) or "no boards"
+        return _status_with_usage("\n\n".join(parts) or "no boards")
     if board and not board_is_live(board):
         return "no such board: %s" % board
     got = status_cards(limit, board)
     if got is None or not got[1]:
-        return "no cards in flight"
-    return _status_blocks(got)
+        return _status_with_usage("no cards in flight")
+    return _status_with_usage(_status_blocks(got))
 
 
 def _status_blocks(got):
@@ -3676,6 +3703,7 @@ def main():
     bd.add_argument("--json", action="store_true")
     sp = sub.add_parser("status", help="the crew cards in flight on the resolved board, or --all boards")
     sp.add_argument("--all", action="store_true", dest="all_boards")
+    sub.add_parser("usage", help="show the shared provider usage meters and governor level (read-only)")
     rs = sub.add_parser("resume", help="no argument: list what could be resumed on every board; a card id resumes it "
                                        "wherever it lives; all resumes every card /crew-stop parked")
     rs.add_argument("target", nargs="?", default=None, help="a card id or all")
@@ -3801,6 +3829,10 @@ def run_command(args):
             return 0
         if args.cmd == "status":
             print(status_text(board=args.board, all_boards=args.all_boards))
+            return 0
+        if args.cmd == "usage":
+            import crew_usage
+            print(crew_usage.command_text())
             return 0
         if args.cmd == "resume":
             print(resume_text(args.target, board=args.board, dry_run=args.dry_run))
