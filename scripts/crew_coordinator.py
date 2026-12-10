@@ -81,14 +81,13 @@ ABANDON_WORDS = re.compile(r"\b(scrap(ped)?|cancel(l?ed)?|abandon(ed)?|drop (it|
 
 
 def board_db(board=None):
-    """The board's kanban.db: an env pin (tests, workers), else the default board, else the board's dir."""
+    """The board's kanban.db: an env pin (tests, workers), else crew_card.board_db_path(), the one path rule, so
+    HERMES_KANBAN_HOME roots the boards here exactly as it does for Hermes. "" for a malformed slug: no file, so
+    the pass reports no board instead of reaching outside the boards dir."""
     pinned = os.environ.get("HERMES_KANBAN_DB") or ""
     if pinned:
         return pinned
-    base = crew_card.base_home()
-    if board and board != "default":
-        return os.path.join(base, "kanban", "boards", board, "kanban.db")
-    return os.path.join(base, "kanban.db")
+    return crew_card.board_db_path(board) or ""
 
 
 def state_path(name, board=None):

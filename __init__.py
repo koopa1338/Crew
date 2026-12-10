@@ -126,14 +126,19 @@ def _which_hermes():
     return shutil.which("hermes")
 
 
-def _tasks_db():
-    """The active board's kanban.db, or None: scripts/crew_card.py kanban_db() is the one resolver."""
+def _tasks_db(board=None):
+    """The active board's kanban.db (or `board`'s), or None: scripts/crew_card.py kanban_db() is the one resolver."""
     resolve = getattr(_card_tool(), "kanban_db", None)
-    return resolve() if callable(resolve) else None
+    if not callable(resolve):
+        return None
+    try:
+        return resolve(board) if board else resolve()
+    except ValueError:  # a malformed CREW_BOARD names no board; the hooks read nothing rather than fail the turn
+        return None
 
 
-def _card_body(task_id):
-    db = _tasks_db()
+def _card_body(task_id, board=None):
+    db = _tasks_db(board)
     if not db or not task_id:
         return ""
     try:
@@ -1121,7 +1126,8 @@ def _create_guard(args, session_id, turn_id):
         c["origin"] = origin
     c["coordinator"] = tool.coordinator_id(_session_get("HERMES_SESSION_ID"))
     try:
-        c = tool.prepare_contract(c)
+        with tool.on_board(str(args.get("board") or "").strip()):
+            c = tool.prepare_contract(c)
     except ValueError as exc:
         return _create_refusal("%s. Ask the owner for exactly these fields (clarify), then call "
                                "kanban_create again." % exc)
@@ -1133,6 +1139,15 @@ def _create_guard(args, session_id, turn_id):
     new = {"body": body, "assignee": assignee,
            "skills": tool.card_skills(assignee, c["role"]),
            "max_runtime_seconds": 3600}
+    if not str(args.get("board") or "").strip():
+        # the kernel's own pick is Hermes's active board; crew's (CREW_BOARD, this folder's project) can differ,
+        # and the card must land where every crew read looks for it
+        try:
+            named = tool.board_argv()
+        except ValueError as exc:
+            return _create_refusal("%s. Fix CREW_BOARD, then call kanban_create again." % exc)
+        if named:
+            new["board"] = named[-1]
     model, provider, pick = c.get("model"), c.get("provider"), None
     if c.get("route") == "auto":
         pick = tool.route_pick(tool.role_task_class(c.get("role")), title or c.get("goal") or "",
@@ -1147,17 +1162,19 @@ def _create_guard(args, session_id, turn_id):
     return {"action": "modify", "args": new}
 
 
-def _drop_kernel_subscription(card_id):
-    """Remove the notify subscription kanban_create's auto-subscribe just wrote for a crew card.
+def _drop_kernel_subscription(card_id, db=None):
+    """Remove the notify subscription kanban_create's auto-subscribe just wrote for a crew card, on the board
+    file `db` the card was created on (the resolved board when None).
 
     The kernel notifier wakes the chat on every blocked / review_requested / changes_requested /
     gave_up event (gateway/kanban_watchers_notifier.py TERMINAL_KINDS), which would put the owner back
     in every retry the coordinator is handling. crew_notify (run by the coordinator pass) reports the ending once
     and raises an owner question only through an ask_owner decision, so a crew card has exactly one return path."""
     try:
+        from pathlib import Path
         from hermes_cli import kanban_db_connect as kbc
         from hermes_cli import kanban_db_notify as kbn
-        conn = kbc.connect()
+        conn = kbc.connect(Path(db)) if db else kbc.connect()
         try:
             for sub in kbn.list_notify_subs(conn, card_id):
                 kbn.remove_notify_sub(conn, task_id=card_id, platform=sub["platform"],
@@ -1181,26 +1198,32 @@ def _created_card_id(result):
     return str(parsed.get("task_id") or "")
 
 
-def _finish_created_card(card_id, session_id, title):
+def _finish_created_card(card_id, session_id, title, board=None):
     """post_tool_call for the intake's kanban_create: what crew_card.open_card does after
-    `hermes kanban create` - the units file, the route record, the origin, the brief - and the window."""
+    `hermes kanban create` - the units file, the route record, the origin, the brief - and the window. All of it
+    on the board the card was created on: the call's `board`, else the board the card is found on. Read off any
+    other board the body is empty, no origin is recorded and the card can never close on its proof."""
     tool = _card_tool()
-    body = _card_body(card_id)
-    if tool is None or not tool.is_crew_body(body):
+    if tool is None:
         return
-    c = tool.parse_contract(body)
-    c["title"] = title
-    model, provider = tool.card_pin(card_id)
-    pick = _PENDING_ROUTES.pop((str(session_id or ""), title), None)
-    if model and provider and pick is None:
-        pick = {"provider": provider, "model": model, "task_class": "hand",
-                "why": "pinned by the intake's Route line"}
-    sid = str(session_id or "")
-    c["brief"] = _CREW_BRIEFS.pop(sid, "")
-    env = tool.session_env(_session_get)
-    tool.finish_card(card_id, c, tool.role_profile(c["role"]), env=env, pick=pick,
-                     pinned=bool(model and provider))
-    _drop_kernel_subscription(card_id)
+    board = str(board or "").strip() or tool.card_home_board(card_id)
+    body = _card_body(card_id, board)
+    if not tool.is_crew_body(body):
+        return
+    with tool.on_board(board):
+        c = tool.parse_contract(body)
+        c["title"] = title
+        model, provider = tool.card_pin(card_id)
+        pick = _PENDING_ROUTES.pop((str(session_id or ""), title), None)
+        if model and provider and pick is None:
+            pick = {"provider": provider, "model": model, "task_class": "hand",
+                    "why": "pinned by the intake's Route line"}
+        sid = str(session_id or "")
+        c["brief"] = _CREW_BRIEFS.pop(sid, "")
+        env = tool.session_env(_session_get)
+        tool.finish_card(card_id, c, tool.role_profile(c["role"]), env=env, pick=pick,
+                         pinned=bool(model and provider))
+        _drop_kernel_subscription(card_id, tool.kanban_db())
     _close_window(session_id)
 
 
@@ -2063,7 +2086,7 @@ def crew_open_hook(tool_name=None, args=None, result=None, **kwargs):
         if card_id and not os.environ.get("HERMES_KANBAN_TASK"):
             try:
                 _finish_created_card(card_id, kwargs.get("session_id"),
-                                     str((args or {}).get("title") or "").strip())
+                                     str((args or {}).get("title") or "").strip(), (args or {}).get("board"))
             except Exception:  # noqa: BLE001 - bookkeeping never fails the intake turn
                 pass
         return None

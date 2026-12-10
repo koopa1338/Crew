@@ -20,6 +20,7 @@ command the verifier can run and a token budget.
       prints only the contract fields of a card (what the verifier may read).
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -405,6 +406,122 @@ def _board_holds_live_board(b_dir):
     return not (isinstance(data, dict) and data.get("archived"))
 
 
+def board_db_path(slug=None):
+    """A board's kanban.db under kanban_home(), as Hermes's kanban_db_path(board=slug): `default` (or no slug)
+    keeps <kanban home>/kanban.db, any other board <kanban home>/kanban/boards/<slug>/kanban.db. None for a
+    malformed slug, so it never becomes a path."""
+    s = _valid_board_slug(slug or DEFAULT_BOARD)
+    if not s:
+        return None
+    if s == DEFAULT_BOARD:
+        return os.path.join(kanban_home(), "kanban.db")
+    return os.path.join(kanban_home(), "kanban", "boards", s, "kanban.db")
+
+
+def board_is_live(slug):
+    """`default` always is; another board only with its board.json and not archived (Hermes's board_exists plus
+    the archived tombstone its get_current_board skips)."""
+    s = _valid_board_slug(slug)
+    if s == DEFAULT_BOARD:
+        return True
+    return bool(s) and _board_holds_live_board(os.path.join(kanban_home(), "kanban", "boards", s))
+
+
+def live_boards():
+    """Every live board that has a kanban.db: `default` first, then the named boards sorted, archived ones left
+    out, in the order Hermes's list_boards() gives them."""
+    found = [DEFAULT_BOARD] if os.path.exists(board_db_path(DEFAULT_BOARD)) else []
+    root = os.path.join(kanban_home(), "kanban", "boards")
+    try:
+        names = sorted(os.listdir(root), key=str.lower)
+    except OSError:
+        names = []
+    for name in names:
+        if name != DEFAULT_BOARD and _valid_board_slug(name) == name and board_is_live(name) \
+                and os.path.exists(board_db_path(name)):
+            found.append(name)
+    return found
+
+
+def _db_holds_card(db, card_id):
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=10)
+        try:
+            return conn.execute("select 1 from tasks where id = ?", (card_id,)).fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def find_card_board(card_id):
+    """The slug of the live board holding `card_id`, or None. Ids are random per board, so the first hit in
+    live_boards() order is the card."""
+    if not card_id:
+        return None
+    for slug in live_boards():
+        if _db_holds_card(board_db_path(slug), card_id):
+            return slug
+    return None
+
+
+def _norm_dir(path):
+    """projects_db._normalize_path plus normcase: two Windows spellings of one folder differ only in case."""
+    p = os.path.abspath(os.path.expanduser(str(path).strip()))
+    return os.path.normcase(p.rstrip("/\\") or p)
+
+
+def _project_rows():
+    """(project id, bound board slug, folder) of every non-archived project folder in the OWNER profile's
+    projects.db (a crew-* role profile's is empty), [] when there is none. Opened read-only: projects_db.connect()
+    runs schema setup, a write this read must never make."""
+    path = os.path.join(owner_home(), "projects.db")
+    if not os.path.isfile(path):
+        return []
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+        try:
+            return conn.execute("select p.id, p.board_slug, pf.path from project_folders pf join projects p "
+                                "on p.id = pf.project_id where p.archived = 0").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+
+
+def project_board(cwd=None):
+    """(slug, source) of the board the owner's Hermes project for `cwd` names, or None.
+
+    The project is matched as Hermes's projects_db.project_for_path matches it: a folder equal to or an ancestor of
+    `cwd`, the deepest folder winning. Its bound board_slug counts while that board is live ("project"); an
+    archived or missing one falls to a live board whose board.json carries the project's id ("project-board")."""
+    rows = _project_rows()
+    if not rows:
+        return None
+    target = _norm_dir(cwd or os.getcwd())
+
+    def owns(folder):
+        stem = _norm_dir(folder)
+        return target == stem or target.startswith(stem.rstrip("/\\") + os.sep)
+
+    owners = [r for r in rows if r[2] and owns(r[2])]
+    if not owners:
+        return None
+    pid, bound, _ = max(owners, key=lambda r: len(_norm_dir(r[2])))
+    bound = _valid_board_slug(bound)
+    if bound and board_is_live(bound):
+        return bound, "project"
+    for slug in live_boards():
+        try:
+            with open(os.path.join(kanban_home(), "kanban", "boards", slug, "board.json"), encoding="utf-8-sig") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if slug != DEFAULT_BOARD and isinstance(meta, dict) and str(meta.get("project_id") or "") == str(pid):
+            return slug, "project-board"
+    return None
+
+
 def _kanban_db_fallback():
     """The bare-interpreter resolver (no hermes_cli to ask), mirroring hermes_cli.kanban_db.kanban_db_path():
     HERMES_KANBAN_BOARD, then <kanban home>/kanban/current, each only for a valid slug naming a live board,
@@ -424,10 +541,7 @@ def _kanban_db_fallback():
         if s and _board_holds_live_board(os.path.join(root, "kanban", "boards", s)):
             slug = s
             break
-    if slug == DEFAULT_BOARD:
-        path = os.path.join(root, "kanban.db")
-    else:
-        path = os.path.join(root, "kanban", "boards", slug, "kanban.db")
+    path = board_db_path(slug)
     return path if os.path.exists(path) else None
 
 
@@ -440,17 +554,79 @@ def _hermes_kanban_db_path():
         return None
 
 
-def kanban_db():
-    """The crew's board file, or None. A HERMES_KANBAN_DB / KANBAN_DB pin naming an existing file wins (the proof
-    board sets them); then Hermes's own resolver where hermes_cli is importable; else _kanban_db_fallback()."""
+# The board an owner call is scoped to (--board, or the board a named card lives on): resolve_board's step 2.
+_BOARD = None
+
+
+@contextlib.contextmanager
+def on_board(slug):
+    """Scope this process's board to `slug` for the block (no-op for None). A pin still wins inside it."""
+    global _BOARD
+    if not slug:
+        yield
+        return
+    saved, _BOARD = _BOARD, slug
+    try:
+        yield
+    finally:
+        _BOARD = saved
+
+
+def resolve_board(cwd=None, board=None):
+    """(slug, db path or None, source): the one board resolver, in this order.
+
+    1 "pin": a HERMES_KANBAN_DB / KANBAN_DB naming an existing file; workers and the proof board are isolated by it,
+      so nothing outranks it. 2 "explicit": `board`, then on_board()'s scope, then CREW_BOARD; a malformed slug is
+      refused, never guessed past. 3 a dispatched run (HERMES_KANBAN_TASK) skips the project lookup: its board is
+      the dispatcher's. 4/5 "project" / "project-board": project_board(cwd). 6 "current": Hermes's own
+      kanban_db_path() where hermes_cli is importable, else _kanban_db_fallback()."""
     for path in (os.environ.get("HERMES_KANBAN_DB") or "", os.environ.get("KANBAN_DB") or ""):
         path = path.strip()
         if path and os.path.exists(path):
-            return path
+            return board_slug(path), path, "pin"
+    want = str(board or _BOARD or os.environ.get("CREW_BOARD") or "").strip()
+    if want:
+        slug = _valid_board_slug(want)
+        if not slug:
+            raise ValueError("invalid board slug %r" % want)
+        return slug, board_db_path(slug), "explicit"
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        found = project_board(cwd)
+        if found:
+            return found[0], board_db_path(found[0]), found[1]
     path = _hermes_kanban_db_path()
-    if path is not None:
-        return path if os.path.exists(path) else None
-    return _kanban_db_fallback()
+    if path is None:
+        path = _kanban_db_fallback()
+    return (board_slug(path) if path else DEFAULT_BOARD), path, "current"
+
+
+def kanban_db(board=None):
+    """The crew's board file (resolve_board()), or None when it does not exist."""
+    path = resolve_board(board=board)[1]
+    return path if path and os.path.exists(path) else None
+
+
+def board_argv(board=None):
+    """`--board <slug>` for a `hermes kanban` call when crew's board is not the one Hermes picks by itself: a pin is
+    inherited by the subprocess and "current" is Hermes's own answer, so both add nothing."""
+    slug, _, source = resolve_board(board=board)
+    return [] if source in ("pin", "current") else ["--board", slug]
+
+
+def card_home_board(card_id):
+    """The board to act on `card_id` through when it is not the resolved one, else None. A pin, an explicit board
+    and a dispatched run are never second-guessed; otherwise a card missing from the resolved board is looked up on
+    every live board, so an owner command that names a card reaches it wherever it lives."""
+    if not card_id or os.environ.get("HERMES_KANBAN_TASK"):
+        return None
+    slug, _, source = resolve_board()
+    if source in ("pin", "explicit"):
+        return None
+    db = kanban_db()
+    if db and _db_holds_card(db, card_id):
+        return None
+    found = find_card_board(card_id)
+    return found if found and found != slug else None
 
 
 def board_slug(db=None):
@@ -463,8 +639,9 @@ def board_slug(db=None):
     return DEFAULT_BOARD
 
 
-def card_row(card_id):
-    db = kanban_db()
+def card_row(card_id, board=None):
+    board = board or card_home_board(card_id)
+    db = kanban_db(board) if board else kanban_db()
     if not db:
         return None
     try:
@@ -871,8 +1048,9 @@ def render_body(c):
     return "\n".join(lines) + "\n"
 
 
-def _kanban(args, timeout=120):
-    return subprocess.run([hermes_bin(), "kanban"] + args, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+def _kanban(args, timeout=120, board=None):
+    return subprocess.run([hermes_bin(), "kanban"] + board_argv(board) + args, capture_output=True, text=True,
+                          timeout=timeout, encoding="utf-8", errors="replace")
 
 
 def _created_id(result):
@@ -885,7 +1063,7 @@ def _created_id(result):
 
 
 def create_card(title, body, assignee, skills=(), parents=(), max_runtime=DEFAULT_RUNTIME,
-                initial_status=None, dry_run=False, model=None, provider=None):
+                initial_status=None, dry_run=False, model=None, provider=None, board=None):
     cmd = ["create", title[:120], "--assignee", assignee, "--max-runtime", max_runtime, "--json"]
     if model:
         cmd += ["--model", model]
@@ -898,12 +1076,13 @@ def create_card(title, body, assignee, skills=(), parents=(), max_runtime=DEFAUL
     if initial_status:
         cmd += ["--initial-status", initial_status]
     if dry_run:
-        return {"dry_run": True, "argv": ["hermes", "kanban"] + cmd, "body": body}
+        return {"dry_run": True, "argv": ["hermes", "kanban"] + board_argv(board) + cmd, "body": body}
     fd, path = tempfile.mkstemp(prefix="crew-card-", suffix=".md")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
     try:
-        r = _kanban(cmd + ["--body-file", path])
+        with on_board(board):
+            r = _kanban(cmd + ["--body-file", path])
     finally:
         os.unlink(path)
     cid = _created_id(r)
@@ -2220,12 +2399,13 @@ def rewrite_line(body, label, value):
     return new if hits else (body or "").rstrip() + "\n" + line + "\n"
 
 
-def pending_proof_ask(card_id):
+def pending_proof_ask(card_id, board=None):
     """The proof question the owner has not answered, or None: the newest `ask_owner` decision that carries a
     `proof_ask` ({kind: "rescope", proposed} or {kind: "blocked", command, reason}), unless a `proof_confirm`
     written by the owner came after it. The coordinator writes it (crew_coordinator.ask_proof),
-    the owner's /crew-proof answer closes it."""
-    db = kanban_db()
+    the owner's /crew-proof answer closes it. Read on the board the card lives on."""
+    board = board or card_home_board(card_id)
+    db = kanban_db(board) if board else kanban_db()
     if not db:
         return None
     rows = q_db(db, "select kind, payload from task_events where task_id = ? and kind in "
@@ -2243,12 +2423,18 @@ def pending_proof_ask(card_id):
     return ask
 
 
-def owner_proof_answer(card_id, brave=False):
+def owner_proof_answer(card_id, brave=False, board=None):
     """The owner's answer to the coordinator's proof question, through /crew-proof: the ONE way a proof command
     other than the opening one, or a flagged one, ever runs. Refused inside any agent run (a worker, the verifier,
-    the coordinator's turn): only the owner's own /crew-proof answer counts, never the model whose proposal it is."""
+    the coordinator's turn): only the owner's own /crew-proof answer counts, never the model whose proposal it is.
+    Every read and write goes to the board the card lives on."""
     if os.environ.get("HERMES_KANBAN_TASK") or os.environ.get("CREW_COORDINATOR_TURN"):
         return "refused: a proof question is answered by the owner (/crew-proof), not from inside a card's run"
+    with on_board(board or card_home_board(card_id)):
+        return _owner_proof_answer(card_id, brave)
+
+
+def _owner_proof_answer(card_id, brave):
     ask = pending_proof_ask(card_id)
     if not ask:
         return "no open proof question on %s" % card_id
@@ -2351,7 +2537,12 @@ def lift_block(card_id, profile=None, body=None):
     """Put a blocked or triaged card back in the queue. Returns {rc, out, status}.
 
     triage: `triage_exit`, with `body` (the coordinator's rewrite: the new approach) when given.
-    blocked / scheduled (a card /crew-stop parked): `hermes kanban unblock`."""
+    blocked / scheduled (a card /crew-stop parked): `hermes kanban unblock`. Acted on through the card's board."""
+    with on_board(card_home_board(card_id)):
+        return _lift_block(card_id, profile, body)
+
+
+def _lift_block(card_id, profile, body):
     row = card_row(card_id)
     if not row:
         return {"rc": 2, "out": "no such card", "status": None}
@@ -2362,7 +2553,7 @@ def lift_block(card_id, profile=None, body=None):
         except (RuntimeError, ValueError) as exc:
             res = {"rc": 2, "out": str(exc)[:200]}
     elif row[2] in ("blocked", "scheduled"):
-        cmd = [hermes_bin()] + (["-p", profile] if profile else []) + ["kanban", "unblock", card_id]
+        cmd = [hermes_bin()] + (["-p", profile] if profile else []) + ["kanban"] + board_argv() + ["unblock", card_id]
         try:
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
         except OSError as exc:      # no runnable hermes (Windows raises where POSIX returns 127): a failed call,
@@ -2439,7 +2630,13 @@ def unstuck_card(card_id):
     """The owner's way out when the coordinator has given up: (ok, text). A card in triage leaves it through the
     kernel's own exit with no field changed (it lands in todo, ready when no parent is open); a blocked card is
     unblocked with `hermes kanban unblock`; so is a card /crew-stop parked (blocked, or scheduled when it was
-    parent-gated), which then resumes with its whole history. Any other state has nothing to unstick."""
+    parent-gated), which then resumes with its whole history. Any other state has nothing to unstick. The card is
+    acted on through the board it lives on."""
+    with on_board(card_home_board(card_id)):
+        return _unstuck_card(card_id)
+
+
+def _unstuck_card(card_id):
     row = card_row(card_id)
     if not row:
         return False, "no such card: %s" % card_id
@@ -2459,7 +2656,13 @@ def retry_card(card_id, budget=None, dry_run=False, unblock=True, profile=None, 
 
     `body` is the card text to retry with (the coordinator's fix already written into it); default the card's
     own. The Budget line is rewritten in it and the result is written once: with the card's way out of triage
-    (`specify_triage_task`) for a triaged card, with `hermes kanban edit --body` for any other."""
+    (`specify_triage_task`) for a triaged card, with `hermes kanban edit --body` for any other. The card is acted
+    on through the board it lives on."""
+    with on_board(card_home_board(card_id)):
+        return _retry_card(card_id, budget, dry_run, unblock, profile, body)
+
+
+def _retry_card(card_id, budget, dry_run, unblock, profile, body):
     row = card_row(card_id)
     if not row:
         return {"ok": False, "why": "no such card: %s" % card_id}
@@ -2726,6 +2929,9 @@ def reexec_under_hermes_python(script):
 def main():
     reexec_under_hermes_python(SELF)
     ap = argparse.ArgumentParser(description="crew contract cards and verdicts")
+    ap.add_argument("--board", default=None, metavar="SLUG",
+                    help="board to act on (default: a pinned board, CREW_BOARD, the board of this folder's Hermes "
+                         "project, else Hermes's current board; a command naming --card follows that card's board)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     o = sub.add_parser("open")
     for name in ("title", "goal", "role", "artifact", "lands", "audience", "done-when", "proof-cmd",
@@ -2822,7 +3028,19 @@ def main():
     le.add_argument("--role", required=True, help="a crew role (%s) or all (comma list)" % ", ".join(all_roles()))
     le.add_argument("--text", required=True, help="one or two lines")
     args = ap.parse_args()
+    try:
+        board = args.board or card_home_board(getattr(args, "card", None))
+    except ValueError as exc:
+        print("refused: %s" % exc)
+        return 4
+    if board:
+        # the env, not on_board(): the crew modules this run imports (crew_watch, crew_notify) load their own
+        # crew_card, and a proof or helper it starts must land on the same board
+        os.environ["CREW_BOARD"] = board
+    return run_command(args)
 
+
+def run_command(args):
     try:
         if args.cmd == "open":
             spec = {k.replace("-", "_"): getattr(args, k.replace("-", "_")) for k in
