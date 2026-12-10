@@ -46,6 +46,7 @@ Exit: 0 when every card it touched is down; 1 when one came back or could not be
       arguments; 3 unknown card id.
 """
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
@@ -69,6 +70,34 @@ KANBAN_DB = (crew_card.kanban_db() or os.environ.get("KANBAN_DB") or os.environ.
 OPEN_STATUSES = ("triage", "todo", "scheduled", "ready", "running", "blocked", "review")
 CLOSED_STATUSES = ("done", "archived")
 TERM_WAIT_S = 1.5
+
+
+@contextlib.contextmanager
+def on_db(db):
+    """Point every read and kernel call in this module at `db` for the block (the board one card lives on)."""
+    global KANBAN_DB
+    saved, KANBAN_DB = KANBAN_DB, db
+    try:
+        yield
+    finally:
+        KANBAN_DB = saved
+
+
+def db_of(card_id):
+    """The kanban.db holding `card_id`: the resolved board first, else whichever live board has it, else None."""
+    if os.path.exists(KANBAN_DB) and crew_card._db_holds_card(KANBAN_DB, card_id):
+        return KANBAN_DB
+    slug = crew_card.find_card_board(card_id)
+    return crew_card.board_db_path(slug) if slug else None
+
+
+def scope_dbs(board, everything):
+    """The boards a park-everything run covers: all live ones, the named one, or the resolved one."""
+    if everything:
+        return [crew_card.board_db_path(s) for s in crew_card.live_boards()] or [KANBAN_DB]
+    if board:
+        return [crew_card.board_db_path(board)] if crew_card.board_is_live(board) else []
+    return [KANBAN_DB]
 
 
 def q(sql, args=()):
@@ -365,25 +394,42 @@ def run(argv=None):
     """The whole stop pass as (exit code, the text it prints). main() prints it; the Hermes Desktop action route
     (dashboard/plugin_api.py) returns the same text to its button."""
     ap = argparse.ArgumentParser(description="Stop crew work: park the card, keep its history.")
-    ap.add_argument("card", nargs="?", help="one card id; without it every open crew card is parked")
+    ap.add_argument("card", nargs="?", help="one card id, on any board; without it every open crew card on the board is parked")
     ap.add_argument("--archive", action="store_true",
                     help="drop the card for good (archive it) instead of parking it; needs a card id")
     ap.add_argument("--dry-run", action="store_true", help="report what would be stopped")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--quiet", action="store_true", help="only the failing cards and the count")
+    ap.add_argument("--board", default=None, help="park every open crew card on this board (no card id)")
+    ap.add_argument("--all", action="store_true", help="park every open crew card on every live board")
     args = ap.parse_args(argv)
 
     if args.archive and not args.card:
         ap.error("--archive drops a card for good: name the card (the all-cards form only parks)")
-    if not os.path.exists(KANBAN_DB):
-        return 2, "no board at %s" % KANBAN_DB
-    cards = q("select id, status, assignee, title, body from tasks")
+    if args.card and (args.board or args.all):
+        ap.error("a card id names its own board: drop --board/--all")
+    if args.board and args.all:
+        ap.error("--board and --all exclude each other")
+    sql = "select id, status, assignee, title, body from tasks"
+    targets = []
     if args.card:
-        targets = stop_targets([dict(c) for c in cards], args.card)
+        db = db_of(args.card)
+        if not db:
+            return (3, "no such card: %s" % args.card) if os.path.exists(KANBAN_DB) else (2, "no board at %s" % KANBAN_DB)
+        with on_db(db):
+            found = stop_targets([dict(c) for c in q(sql)], args.card)
+        targets = [(db, c) for c in found]
         if not targets:
             return 3, "no such card: %s" % args.card
     else:
-        targets = stop_targets([dict(c) for c in cards])
+        dbs = scope_dbs(args.board, args.all)
+        if not dbs:
+            return 2, "no such board: %s" % args.board
+        if not any(os.path.exists(d) for d in dbs):
+            return 2, "no board at %s" % dbs[0]
+        for db in (d for d in dbs if os.path.exists(d)):
+            with on_db(db):
+                targets += [(db, c) for c in stop_targets([dict(c) for c in q(sql)])]
     if not targets:
         # a dry run says so even when there is nothing to do, so the caller can see which mode answered
         return 0, "stop%s: nothing to stop (0 card(s) open)" % (" (dry run)" if args.dry_run else "")
@@ -392,8 +438,9 @@ def run(argv=None):
     mode = "dry run" if args.dry_run else "stop"
     if not args.quiet:
         out.append("crew stop - %s  %d card(s)%s" % (mode, len(targets), "  (--dry-run)" if args.dry_run else ""))
-    for card in targets:
-        lines, ok, facts = stop_card(card, args.dry_run, args.archive)
+    for db, card in targets:
+        with on_db(db):
+            lines, ok, facts = stop_card(card, args.dry_run, args.archive)
         results.append(facts)
         if not ok:
             fails.append(card["id"])

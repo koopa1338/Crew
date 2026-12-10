@@ -328,7 +328,7 @@ at once. The **Hermes web UI** dashboard tab runs the same app too.
 | *(reply to a crew report)* | Answer the card-ended message crew posts into your chat with "rework it" and the intake runs for a follow-up card, no `/crew` retyped (your next message only, within 30 min). |
 | `/crew-status` | Cards in flight, the coordinator's last decision, any question for you. No model call. |
 | `/crew-graph <card\|latest>` | One card's flow graph in the terminal (`--watch N`, `--html`). No model call. |
-| `/crew-stop [<card>]` | Park one card, or every open crew card: worker killed, card held with its history, nothing archived. `--archive <card>` drops one for good. No model call. |
+| `/crew-stop [<card>]` | Park one card (on any board), or every open crew card on the board (`--board SLUG`, `--all`): worker killed, card held with its history, nothing archived. `--archive <card>` drops one for good. No model call. |
 | `/crew-unstuck <card>` | Put a card the coordinator gave up on, or one you parked with `/crew-stop`, back in the queue (out of triage unchanged, or unblocked). No model call. |
 | `/crew-safety [brave\|safe]` | Show or set how careful unattended proof commands are (see below). No model call. |
 | `/crew-proof <card> <yes\|brave>` | Answer a card's proof question: `yes` accepts a proposed proof command, `brave` runs a blocked one. No model call. |
@@ -342,6 +342,23 @@ Set up Hermes.Crew for my Hermes profile NAME: from the Hermes.Crew package run 
 then hermes -p NAME plugins doctor crew and fix anything it reports. Finish by sending /crew-status in my chat
 and tell me what it answered.
 ```
+
+## Boards
+
+Crew works on every Hermes kanban board, not just the current one. The board a command acts on is the first of:
+a pinned `HERMES_KANBAN_DB`; an explicit `--board SLUG` (or `CREW_BOARD`); inside a dispatched run, the dispatcher's
+own board; the board of the Hermes project bound to the folder you are in; Hermes's current board. A command that
+names a card (`/crew-stop`, `/crew-graph`, `/crew-diagnose`, `/crew-unstuck`) finds it on whichever live board
+holds it.
+
+- `/crew-boards`: every live board, its project, and the crew cards on it.
+- `/crew-resume [<card>|all] [--board SLUG]`: continue what is down, on any board; `--dry-run` changes nothing.
+- `/crew-adopt <card>`: turn a plain card into a crew card (plan first, `apply` is owner-only).
+- `/crew-stop --board SLUG` or `--all`: park every open crew card on one board or on every live board; plain cards
+  are never touched.
+
+To run this fork instead of the upstream plugin: `hermes plugins install koopa1338/Crew` (origin is
+https://github.com/koopa1338/Crew).
 
 ## Lineups: specialised crews
 

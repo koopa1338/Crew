@@ -37,9 +37,10 @@ REASON_CHARS = 400
 NO_REASON = "no reason recorded on the board"
 
 
-def board_rows(state, card):
-    """The barest rows for the cards in that state, or None when there is no board to read."""
-    db = kanban_db()
+def board_rows(state, card, board=None):
+    """The barest rows for the cards in that state, or None when there is no board to read. A named card is read
+    on the board it lives on."""
+    db = kanban_db(board or (crew_card.card_home_board(card) if card else None))
     if not db:
         return None
     sql = ("select t.id, t.title, t.status, t.assignee, t.block_kind, t.created_at, t.result, "
@@ -161,6 +162,7 @@ def main(argv=None):
     ap.add_argument("--state", default="blocked",
                     help="one of %s (default blocked)" % "|".join(STATES))
     ap.add_argument("--card", default=None, help="one card id, whatever state it is in")
+    ap.add_argument("--board", default=None, help="the board to read (default: the card's own, else the resolved one)")
     ap.add_argument("--json", action="store_true", help="the same result as data")
     args = ap.parse_args(argv)
 
@@ -169,7 +171,7 @@ def main(argv=None):
         print("unknown state %r: %s" % (state, "|".join(STATES)))
         return 1
 
-    rows = board_rows(None if args.card else state, args.card)
+    rows = board_rows(None if args.card else state, args.card, args.board)
     if rows is None:
         print("no board to read: HERMES_KANBAN_DB, KANBAN_DB and %s are all missing"
               % os.path.join(base_home(), "kanban.db"))

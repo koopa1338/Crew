@@ -171,6 +171,20 @@ stored once). Record: the `crew_lesson` tool (`role`, `text`). Read: the `pre_ll
 `crew_intake_preload` appends the `all` ones to `<crew-facts>`. The `pre_tool_call` guard refuses `skill_manage`
 on any skill under the plugin's `skills/` in every profile. The lessons file itself is data, never shipped (the script is).
 
+## Boards
+
+The board a crew command acts on is the first of: a pinned `HERMES_KANBAN_DB` / `KANBAN_DB`; an explicit
+`--board SLUG` (or `CREW_BOARD`); inside a dispatched run (`HERMES_KANBAN_TASK`), the dispatcher's board; the board
+of the Hermes project bound to the working folder (project board, else its `board_slug`); Hermes's current board.
+A command that names a card finds it on whichever live board holds it (`crew_card.find_card_board`); that covers
+`/crew-stop`, `/crew-graph`, `/crew-diagnose` (and the `crew_diagnose` tool, which also takes an optional `board`),
+`/crew-resume` and `/crew-unstuck`. The park-everything form of `/crew-stop` takes `--board SLUG` (one board) or
+`--all` (every live board); archived boards are skipped and cards without the crew contract are never touched.
+`/crew-boards`, `/crew-resume` and `/crew-adopt` are described under Commands above.
+
+Install this fork instead of the upstream plugin: `hermes plugins install koopa1338/Crew` (origin is
+https://github.com/koopa1338/Crew).
+
 ## Flow graph
 - The step lines under a card are a six-line terminal window: a new line slides in at the bottom, the oldest slides out, and a tool call in flight ticks a stopwatch on its chip
 - An edge into a node that is working carries a dot travelling along the path, over a dashed flow line; it settles to a plain line when the node finishes

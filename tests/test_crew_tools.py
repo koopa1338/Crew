@@ -197,7 +197,7 @@ class OtherToolTests(ToolTestCase):
         self.assertEqual(2, len(res["children"]))
 
     def test_diagnose_without_a_board_says_so_and_an_unknown_state_names_the_valid_ones(self):
-        with mock.patch.object(crew_tools._diag, "kanban_db", lambda: None):
+        with mock.patch.object(crew_tools._diag, "kanban_db", lambda _b=None: None):
             self.assertIn("no board to read", call("crew_diagnose", {})["error"])
         bad = call("crew_diagnose", {"state": "sleeping"})["error"]
         self.assertIn("unknown state", bad)

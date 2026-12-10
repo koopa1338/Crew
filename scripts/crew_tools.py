@@ -132,7 +132,8 @@ def crew_diagnose(args):
     state = str(args.get("state") or "blocked").strip().lower()
     if not card and state not in _diag.STATES:
         raise ValueError("unknown state %r: %s" % (state, "|".join(_diag.STATES)))
-    rows = _diag.board_rows(None if card else state, card)
+    board = str(args.get("board") or "").strip() or None
+    rows = _diag.board_rows(None if card else state, card, board)
     if rows is None:
         return _out({"error": "no board to read: HERMES_KANBAN_DB, KANBAN_DB and %s are all missing"
                               % os.path.join(crew_card.base_home(), "kanban.db")})
@@ -189,7 +190,8 @@ SCHEMAS = {
         "description": "Read why each card in one board state is there (reason, wait, runs, spend, the "
                        "coordinator's last decision); read-only, an unknown state is refused.",
         "parameters": _obj({"state": {"type": "string", "enum": list(_diag.STATES)},
-                                "card": {"type": "string", "description": "one card id, any state"}})},
+                                "card": {"type": "string", "description": "one card id, any state, on any board"},
+                                "board": {"type": "string", "description": "board slug; default the card's own board"}})},
 }
 
 

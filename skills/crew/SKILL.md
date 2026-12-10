@@ -241,7 +241,13 @@ refusal names the missing fields: ask the owner for exactly those through `clari
 with different artifacts go through `crew_plan(spec={...the plan object...})`
 instead (at most 6 children, never two writers on one artifact; the tool refuses an incomplete child).
 
-## Resuming cards (owner commands, no model)
+## Boards and resuming cards (owner commands, no model)
+
+The board a command acts on is the first of: a pinned `HERMES_KANBAN_DB`; an explicit `--board SLUG`; inside a
+dispatched run, the dispatcher's own board; the board of the Hermes project bound to the folder; Hermes's current
+board. A command that names a card finds it on whichever board holds it. `/crew-stop --board SLUG` or `--all` parks
+every open crew card on one or every board and never touches a plain card. To run this fork: `hermes plugins
+install koopa1338/Crew`.
 
 `/crew-boards` shows every board and where this folder lands; `/crew-status --all` groups cards by board.
 `/crew-resume` lists every crew card that is down on any board with why and the command to continue;

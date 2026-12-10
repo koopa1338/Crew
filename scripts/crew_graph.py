@@ -2219,8 +2219,14 @@ def main(argv=None):
     ap.add_argument("--outdir", default=None, help="output directory for default JSON/HTML paths")
     ap.add_argument("--color", dest="color", action="store_true", default=None)
     ap.add_argument("--no-color", dest="color", action="store_false")
+    ap.add_argument("--board", default=None, help="the board to read (default: the card's own, else the resolved one)")
     args = ap.parse_args(argv)
+    named = args.card if args.card and args.card != "latest" else None
+    with crew_card.on_board(args.board or (crew_card.card_home_board(named) if named else None)):
+        return render_run(args)
 
+
+def render_run(args):
     colour = args.color if args.color is not None else bool(sys.stdout.isatty())
 
     if args.recent:
