@@ -145,6 +145,12 @@ class WatchTests(unittest.TestCase):
         self.assertIn("was stopped", self.check(cid)[0])
         self.assertIn("not on the board", self.check("t_nope")[0])
 
+    def test_a_governor_held_card_is_not_reported_as_stopped_by_the_owner(self):
+        cid = self.card(status="blocked")
+        self.kb.block_task(self.conn, cid, reason="usage-hold until 2033-01-01T00:00:00+00:00 - rolling 95", kind="needs_input")
+        self.assertIsNone(self.check(cid))
+        self.assertEqual([], N.sent_keys(self.state, cid))
+
     def test_an_abandoned_card_reports_once(self):
         cid = self.card()
         self.decide(cid, decision="abandon", why="owner said scrap it")

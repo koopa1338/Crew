@@ -25,6 +25,15 @@ import crew_card  # noqa: E402
 import crew_proof_board  # noqa: E402
 import crew_usage  # noqa: E402
 
+
+def _load_plugin():
+    import importlib.util
+    path = os.path.join(os.path.dirname(HERE), "__init__.py")
+    spec = importlib.util.spec_from_file_location("crew_usage_proof_plugin", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
 FAKE_KEY = "proof-only-not-a-real-credential"
 FAILS = []
 BODY = "Role: worker\nCoordinator: owner/s\nBudget: 200000 tokens\n\nGOAL: proof\nDone when: done\n\nproof command: true\n"
@@ -130,7 +139,7 @@ def main():
             snapshot = monitor.snapshot()
             check("the fake meter is read over loopback HTTP",
                   snapshot["active"] and snapshot["level"] == "OK" and MeterHandler.state["auth"]
-                  and MeterHandler.state["user_agent"] == "crew-usage/0.11.1"
+                  and MeterHandler.state["user_agent"] == crew_usage.USER_AGENT
                   and MeterHandler.state["rejected"] == 0,
                   "calls=%d level=%s ua=%s rejected=%d" % (MeterHandler.state["calls"], snapshot["level"],
                                                            MeterHandler.state["user_agent"],
@@ -174,6 +183,30 @@ def main():
                   and status(conn, cards["question"]) == "blocked",
                   "ready=%s low=%s question=%s" % (status(conn, cards["ready"]), status(conn, cards["low"]),
                                                    status(conn, cards["question"])))
+            conn.close()
+
+            conn = connect_board(db)
+            seed(conn, cards["ready"], "ready", 10)
+            seed(conn, cards["low"], "ready", 0)
+            seed(conn, cards["running"], "running", 0)
+            seed(conn, cards["question"], "blocked", 0)
+            plugin = _load_plugin()
+            plugin._USAGE_TOOL = crew_usage
+            crew_usage._MONITOR = monitor
+            MeterHandler.state["rolling"] = 95
+            before = {cid: conn.execute("select count(*) from task_events where task_id = ?", (cid,)).fetchone()[0]
+                      for cid in cards.values()}
+            plugin.crew_usage_tick()
+            conn = connect_board(db)
+            check("the registered dispatch-tick hook parks ready work and nothing else moved",
+                  status(conn, cards["ready"]) == "blocked" and status(conn, cards["low"]) == "blocked"
+                  and status(conn, cards["running"]) == "running" and status(conn, cards["question"]) == "blocked"
+                  and conn.execute("select count(*) from task_events where task_id = ? and kind = 'blocked'",
+                                   (cards["question"],)).fetchone()[0] == before[cards["question"]]
+                  and conn.execute("select count(*) from task_events where task_id = ? and kind = 'blocked'",
+                                   (cards["running"],)).fetchone()[0] == 0,
+                  "ready=%s low=%s running=%s question=%s" % tuple(status(conn, cards[k]) for k in
+                      ("ready", "low", "running", "question")))
             conn.close()
         finally:
             try:

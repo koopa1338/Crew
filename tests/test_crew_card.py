@@ -825,7 +825,9 @@ class UsageGovernorTests(unittest.TestCase):
             raise AssertionError("status read the usage meter")
 
         monitor = crew_usage.UsageMonitor({}, lambda _p, _c: "", forbidden_opener)
-        with mock.patch.object(crew_usage, "_MONITOR", monitor):
+        with mock.patch.object(crew_usage, "_MONITOR", monitor), \
+                mock.patch.object(crew_card, "roles_defaults", return_value={}), \
+                mock.patch.object(crew_card, "config_value", return_value=None):
             self.assertEqual("", crew_usage.status_line())
         self.assertEqual([], calls)
 
@@ -861,15 +863,17 @@ class StatusTests(CardTestCase):
         self.conn.close()
         os.remove(self.db)
         os.environ.pop("HERMES_KANBAN_DB")
-        self.assertIsNone(crew_card.status_cards())
-        self.assertEqual("no cards in flight", crew_card.status_text())
+        with mock.patch.object(crew_card, "roles_defaults", return_value={}):
+            self.assertIsNone(crew_card.status_cards())
+            self.assertEqual("no cards in flight", crew_card.status_text())
         self.conn = sqlite3.connect(self.db)
         self.conn.executescript("create table tasks (id text, title text, body text, status text, assignee text, created_at integer);"
                                 "create table task_events (id integer primary key, task_id text, kind text, payload text);")
         os.environ["HERMES_KANBAN_DB"] = self.db
         self.card("t_done", "done", 1)
         self.conn.commit()
-        self.assertEqual("no cards in flight", crew_card.status_text())
+        with mock.patch.object(crew_card, "roles_defaults", return_value={}):
+            self.assertEqual("no cards in flight", crew_card.status_text())
 
     def test_only_crew_cards_in_flight_newest_first(self):
         self.card("t_old", "running", 1)

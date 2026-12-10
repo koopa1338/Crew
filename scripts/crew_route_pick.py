@@ -56,32 +56,21 @@ def load_plugin():
     return mod
 
 
-PAID_ROWS = {"opencode-go": True}     # the role profile's own paid model is always on Jev's menu
+def paid_providers():
+    pools = crew_card.allowance_pools()
+    out = set()
+    for prov, mapping in pools.items():
+        if isinstance(mapping, dict):
+            default = str(mapping.get("_default") or "").strip()
+            if default:
+                out.add(prov)
+    return out
 
 
 def profile_default_model(profile=None):
     """(provider, model) the role profile itself runs - the paid row Jev may choose."""
     prof = profile or os.environ.get("CREW_ROLE_PROFILE") or ""
-    if not prof:
-        return None, None
-    cfg = os.path.join(crew_card.default_home(), "profiles", prof, "config.yaml")
-    if not os.path.isfile(cfg):
-        return None, None
-    prov = model = None
-    block = False
-    for line in open(cfg, encoding="utf-8"):
-        if line.startswith("model:"):
-            block = True
-            continue
-        if block:
-            if line[:1] not in (" ", "\t"):
-                break
-            k, _, v = line.strip().partition(":")
-            if k == "provider":
-                prov = v.strip()
-            elif k == "default":
-                model = v.strip()
-    return prov, model
+    return crew_card.profile_model(prof or None)
 
 
 def refresh_stale(wr, mod):
@@ -150,10 +139,11 @@ def pick(text, target_profile=None):
                     why="Jev gate (conf %s, %ss) escalated to %s: this card runs on the paid model "
                         "%s/%s" % (j.get("confidence"), j.get("latency_s"), j.get("label"),
                                    paid_prov, paid_model))
-    # Paid is a fact of the row: the profile's own model (PAID_ROWS) or a router host whose POOL row says
+    # Paid is a fact of the row: the profile's own model (data) or a router host whose POOL row says
     # paid=True (deepseek) - the card's route event must say so either way.
-    paid = prov in PAID_ROWS or bool((wr.POOL.get(prov) or {}).get("paid"))
-    if prov in PAID_ROWS:                               # the profile's paid model: keep the Hermes provider id
+    paid_rows = paid_providers()
+    paid = prov in paid_rows or bool((wr.POOL.get(prov) or {}).get("paid"))
+    if prov in paid_rows:
         hermes, label = prov, "%s:%s" % (prov, model)
     else:
         hermes = mod.HERMES_PROVIDER.get(prov)

@@ -66,7 +66,13 @@ class SettingsCase(unittest.TestCase):
 
 
 GO_POOLS = {"allowance_pool": {"opencode-go": {"_default": "go", "free": ["muse-ember-1.1-free",
-                                                                      "subq-savant-1.4-free"]}}}
+                                                                      "subq-savant-1.4-free"]}},
+            "usage_governor": {"adapter": "opencode-go", "provider": "opencode-go",
+                               "credential": "oc_go",
+                               "endpoint": "https://opencode.ai/inference/go/v1/usage",
+                               "cache_seconds": 60, "timeout_seconds": 5,
+                               "rolling_warn": 70, "rolling_hold": 90,
+                               "weekly_warn": 70, "weekly_hold": 90, "warn_priority": 0}}
 
 
 class PoolGovernorTests(SettingsCase):
@@ -87,12 +93,15 @@ class PoolGovernorTests(SettingsCase):
         os.environ.clear()
         os.environ.update(self._env)
 
-    def _profile(self, name, model):
+    def _profile_text(self, name, text):
         d = os.path.join(self.home, "profiles", name)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as fh:
-            fh.write("model: {default: %s, provider: opencode-go}\n" % model)
+            fh.write(text)
         return d
+
+    def _profile(self, name, model):
+        return self._profile_text(name, "model: {default: %s, provider: opencode-go}\n" % model)
 
     def test_pool_parks_matrix(self):
         self.assertFalse(crew_usage.pool_parks("HOLD", "free"), "free pool runs on a spent allowance")
@@ -113,6 +122,17 @@ class PoolGovernorTests(SettingsCase):
         self.assertEqual("go", crew_card.card_pool("free-prof", "opencode-go", "glm-5.3"))
         self.assertIsNone(crew_card.card_pool("free-prof", "gemini", "gemini-3.6-flash"))
         self.assertIsNone(crew_card.card_pool("no-such-profile", "", ""))
+
+    def test_card_pool_resolves_a_prefixed_model_with_an_empty_provider(self):
+        self.assertEqual("go", crew_card.card_pool("", "", "opencode-go/deepseek-v4.1-flash"))
+        self.assertEqual("free", crew_card.card_pool("", "", "opencode-go/muse-ember-1.1-free"))
+        self.assertEqual("go", crew_card.card_pool("no-such-profile", "", "opencode-go/deepseek-v4.1-flash"))
+        self.assertIsNone(crew_card.card_pool("", "", "mystery/model-1"))
+
+    def test_profile_model_reads_block_style_with_a_blank_line(self):
+        self._profile_text("block-prof", "model:\n  provider: opencode-go\n\n  default: deepseek-v4.1-flash\n")
+        self.assertEqual(("opencode-go", "deepseek-v4.1-flash"), crew_card.profile_model("block-prof"))
+        self.assertEqual("go", crew_card.card_pool("block-prof", "", ""))
 
 
 class LevelTests(SettingsCase):
@@ -180,7 +200,8 @@ def monitor(payload_value=None, opener=None, loader=None, monotonic=None, **sett
         return io.BytesIO(json.dumps(payload_value or payload()).encode())
 
     return crew_usage.UsageMonitor(
-        settings=dict({"cache_seconds": 0}, **settings),
+        settings=dict({"adapter": "opencode-go", "provider": "opencode-go", "credential": "oc_go",
+                       "endpoint": "https://opencode.ai/inference/go/v1/usage", "cache_seconds": 0}, **settings),
         credential_loader=loader or (lambda _provider, _credential: SECRET),
         opener=opener or default_opener,
         monotonic=monotonic), seen
@@ -194,7 +215,7 @@ class MonitorTests(SettingsCase):
         self.assertEqual("OK", snap["level"])
         self.assertEqual(62.0, snap["meters"]["rolling"]["percent"])
         self.assertTrue(seen["authorization_ok"])
-        self.assertEqual("crew-usage/0.11.1", seen["user_agent"])
+        self.assertEqual(crew_usage.USER_AGENT, seen["user_agent"])
         self.assertFalse(str(seen["user_agent"]).startswith("Python-urllib"))
         self.assertFalse(SECRET in json.dumps(snap))
         self.assertNotIn("Bearer", crew_usage.format_usage(snap))
@@ -255,7 +276,10 @@ class MonitorTests(SettingsCase):
             calls.append(1)
             return io.BytesIO(json.dumps(payload(state["rolling"], reset=iso(NOW + 3600))).encode())
 
-        mon = crew_usage.UsageMonitor({"cache_seconds": 60}, lambda _p, _c: SECRET, opener,
+        mon = crew_usage.UsageMonitor({"adapter": "opencode-go", "provider": "opencode-go",
+                                       "credential": "oc_go",
+                                       "endpoint": "https://opencode.ai/inference/go/v1/usage",
+                                       "cache_seconds": 60}, lambda _p, _c: SECRET, opener,
                                       monotonic=lambda: clock[0])
         first = mon.snapshot()
         state["rolling"] = 80
@@ -347,7 +371,10 @@ class GovernorTests(SettingsCase):
             calls.append(1)
             return io.BytesIO(json.dumps(payload(state["rolling"], state["weekly"], reset=state["reset"])).encode())
 
-        mon = crew_usage.UsageMonitor({"cache_seconds": 0}, lambda _p, _c: SECRET, opener or live_opener)
+        mon = crew_usage.UsageMonitor({"adapter": "opencode-go", "provider": "opencode-go",
+                                       "credential": "oc_go",
+                                       "endpoint": "https://opencode.ai/inference/go/v1/usage",
+                                       "cache_seconds": 0}, lambda _p, _c: SECRET, opener or live_opener)
         mon.calls = calls  # type: ignore[attr-defined]
         mon.state = state  # type: ignore[attr-defined]
         return mon
@@ -513,6 +540,82 @@ class GovernorTests(SettingsCase):
         self.assertIn("usage: rolling 62%", out.getvalue())
         self.assertEqual("ready", self.status(card))
 
+    def test_a_card_flipped_running_between_listing_and_parking_is_left_alone(self):
+        card = self.add(0)
+        self.pin(card, "deepseek-v4.1-flash", "opencode-go")
+        before = self.events(card)
+        real = crew_usage._ready_cards
+
+        def flipped(db):
+            cards = real(db)
+            self.kb.claim_task(self.conn, card, claimer="w")
+            return cards
+
+        with mock.patch.object(crew_usage, "_ready_cards", flipped):
+            result = crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
+        self.assertEqual("running", self.status(card))
+        self.assertNotIn(card, [a["card"] for a in result["actions"]])
+        self.assertEqual(before, self.events(card)[:len(before)])
+
+    def test_park_card_refuses_a_running_card_for_a_usage_mark(self):
+        card = self.add(0)
+        self.kb.claim_task(self.conn, card, claimer="w")
+        with crew_stop.on_db(self.db):
+            word, _out = crew_stop.park_card(card, False, reason="usage-hold until soon - rolling 95")
+        self.assertEqual("not parked (running)", word)
+        self.assertEqual("running", self.status(card))
+
+    def test_resume_and_unstuck_never_release_a_governor_hold_while_the_meter_says_hold(self):
+        card = self.add(0)
+        self.pin(card, "deepseek-v4.1-flash", "opencode-go")
+        hold = self.meter_monitor(rolling=95)
+        crew_usage.govern(monitor=hold, now=NOW)
+        self.assertEqual("blocked", self.status(card))
+        crew_usage._MONITOR = hold
+        with mock.patch.object(crew_card, "live_boards", return_value=[crew_card.DEFAULT_BOARD]), \
+                mock.patch.object(crew_card, "board_db_path", return_value=self.db), \
+                mock.patch.object(crew_card, "pin_refusal", return_value=""):
+            out = crew_card.resume_text("all")
+        self.assertIn("held by the usage governor", out)
+        self.assertEqual("blocked", self.status(card))
+        ok, text = crew_card.unstuck_card(card)
+        self.assertFalse(ok)
+        self.assertIn("held by the usage governor", text)
+        self.assertEqual("blocked", self.status(card))
+        hold.state["rolling"] = 10
+        crew_usage.govern(monitor=hold, now=NOW)
+        self.assertEqual("ready", self.status(card))
+
+    def test_resume_entries_classify_a_governor_hold_on_its_own_board(self):
+        card = self.add(0)
+        self.pin(card, "deepseek-v4.1-flash", "opencode-go")
+        crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
+        self.assertEqual("blocked", self.status(card))
+        slug = crew_card.DEFAULT_BOARD
+        with mock.patch.object(crew_card, "live_boards", return_value=[slug]), \
+                mock.patch.object(crew_card, "board_db_path", return_value=self.db):
+            entries = {e["id"]: e for e in crew_card.resume_entries()}
+        self.assertEqual("usage-held", entries[card]["kind"])
+        self.assertTrue(entries[card]["why"].startswith("held by the usage governor until "))
+        self.assertNotIn("stopped by owner", entries[card]["why"])
+
+    def test_unavailable_meter_is_visible_only_when_configured(self):
+        def dead(_request, timeout=None):
+            raise socket.timeout("slow")
+
+        mon = self.meter_monitor(opener=dead)
+        snap = mon.snapshot()
+        self.assertTrue(snap["configured"])
+        self.assertFalse(snap["active"])
+        line = crew_usage.unavailable_line(snap)
+        self.assertTrue(line.startswith("usage meter unavailable ("))
+        self.assertTrue(line.endswith("governor not holding anything"))
+        self.assertIn(line, crew_usage.report(snap))
+        crew_usage._MONITOR = mon
+        self.assertEqual(line, crew_usage.status_line())
+        unconfigured = dict(snap, configured=False)
+        self.assertEqual("", crew_usage.unavailable_line(unconfigured))
+
 
 def _load_plugin():
     spec = importlib.util.spec_from_file_location("crew_usage_plugin_under_test", str(REPO / "__init__.py"))
@@ -547,6 +650,20 @@ class PluginWiringTests(unittest.TestCase):
         plugin = _load_plugin()
         with mock.patch.object(plugin, "_usage_tool", return_value=crew_usage):
             self.assertEqual("Usage: /crew-usage", plugin._cmd_usage("extra"))
+
+    def test_quota_failure_log_sanitizes_the_exception_text(self):
+        plugin = _load_plugin()
+        home = tempfile.mkdtemp(dir=_TMP)
+        self.addCleanup(shutil.rmtree, home, True)
+        secret = "sk-live-" + "A" * 32
+        plugin.HOME = home
+        plugin._log_quota_failure("t_x", RuntimeError("failed Authorization: Bearer %s token=%s\nsecond line" % (secret, secret)))
+        with open(os.path.join(home, "crew", "quota-errors.log"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn(secret, text)
+        self.assertNotIn("Bearer " + secret, text)
+        self.assertIn("[redacted]", text)
+        self.assertEqual(1, len(text.strip().splitlines()))
 
 
 if __name__ == "__main__":

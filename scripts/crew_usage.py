@@ -28,16 +28,29 @@ USAGE_WARN_MARK = crew_card.USAGE_WARN_MARK
 GOVERNOR_NAME = "crew usage governor"
 WINDOWS = ("rolling", "weekly")
 
-# Declared plugin defaults, not provider logic. roles.json's optional top-level `usage_governor` mapping and then the
-# profile's `crew.usage_*` scalars override these; a different adapter can therefore be configured without a code edit.
+
+def _plugin_version():
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "plugin.yaml"), encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("version:"):
+                    return line.split(":", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+_PLUGIN_VERSION = _plugin_version()
+USER_AGENT = "crew-usage/%s" % _PLUGIN_VERSION if _PLUGIN_VERSION else "crew-usage"
+
 DEFAULT_SETTINGS = {
-    "adapter": "opencode-go",
-    "provider": "opencode-go",
-    "credential": "oc_go",
-    "endpoint": "https://opencode.ai/inference/go/v1/usage",
+    "adapter": "",
+    "provider": "",
+    "credential": "",
+    "endpoint": "",
     "cache_seconds": 60,
     "timeout_seconds": 5,
-    "user_agent": "crew-usage/0.11.1",
+    "user_agent": USER_AGENT,
     "rolling_warn": 70,
     "rolling_hold": 90,
     "weekly_warn": 70,
@@ -70,10 +83,16 @@ def _number(value, fallback):
 
 
 def load_settings(overrides=None):
-    """The effective, non-secret governor settings; the off switch is `crew.usage_governor: off`."""
+    """The effective, non-secret governor settings; the off switch is `crew.usage_governor: off`.
+
+    Adapter, provider, credential and endpoint come from roles.json `usage_governor`, then the
+    profile's `crew.usage_*` scalars, then explicit overrides. With no data at all the adapter
+    stays empty and the meter is simply unavailable (fail open); no product name is a default.
+    """
     out = dict(DEFAULT_SETTINGS)
     configured = False
     enabled = True
+    declared = None
     try:
         declared = crew_card.roles_defaults().get("usage_governor")
     except Exception:  # noqa: BLE001 - a bad roles file must not stop dispatch
@@ -150,10 +169,10 @@ def _reset_epoch(value):
 class GoUsageAdapter:
     """Translate the OpenCode Go usage document into the monitor's provider-neutral meter shape."""
 
-    def fetch(self, endpoint, key, timeout, opener, user_agent="crew-usage/0.11.1"):
+    def fetch(self, endpoint, key, timeout, opener, user_agent=None):
         request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + key,
                                                             "Accept": "application/json",
-                                                            "User-Agent": user_agent or "crew-usage/0.11.1"})
+                                                            "User-Agent": user_agent or USER_AGENT})
         with opener(request, timeout=timeout) as response:
             payload = json.load(response)
         return self.parse(payload)
@@ -225,12 +244,11 @@ def _short_reset(epoch):
 class UsageMonitor:
     """Sixty-second cached meter reads. Every failure is sanitized, cached, and fails open."""
 
-    def __init__(self, settings=None, credential_loader=None, opener=None, monotonic=None, now=None):
+    def __init__(self, settings=None, credential_loader=None, opener=None, monotonic=None):
         self.overrides = settings
         self.credential_loader = credential_loader or pool_credential
         self.opener = opener or urllib.request.urlopen
         self.monotonic = monotonic or time.monotonic
-        self.now = now or time.time
         self._cache = None
         self._cache_at = 0.0
         self._cache_key = None
@@ -250,13 +268,13 @@ class UsageMonitor:
         self._notice_key = key
         return out
 
-    def snapshot(self, force=False):
+    def snapshot(self):
         config = self.config()
         cache_key = tuple(sorted((key, value) for key, value in config.items()))
         if not config["enabled"]:
             return self._result(config, note="usage governor off")
         tick = self.monotonic()
-        if not force and self._cache is not None and cache_key == self._cache_key \
+        if self._cache is not None and cache_key == self._cache_key \
                 and tick - self._cache_at < config["cache_seconds"]:
             cached = copy.deepcopy(self._cache)
             cached["notice"] = ""
@@ -279,7 +297,7 @@ class UsageMonitor:
             else:
                 try:
                     meters = adapter.fetch(str(config["endpoint"]), key, float(config["timeout_seconds"]), self.opener,
-                                           str(config.get("user_agent") or "crew-usage/0.11.1"))
+                                           str(config.get("user_agent") or USER_AGENT))
                     out = self._result(config, active=True, **evaluate(meters, config))
                 except urllib.error.HTTPError as exc:
                     out = self._result(config, note="usage meter unavailable (HTTP %s); fail open" % exc.code)
@@ -298,6 +316,14 @@ class UsageMonitor:
         self._cache_at = tick
         self._cache_key = cache_key
         return out
+
+
+def unavailable_line(snapshot):
+    if snapshot.get("active") or not snapshot.get("enabled") or not snapshot.get("configured"):
+        return ""
+    reason = snapshot.get("note") or "unavailable"
+    reason = reason.replace("; governor inactive", "").replace("; fail open", "").strip()
+    return "usage meter unavailable (%s), governor not holding anything" % reason
 
 
 def format_usage(snapshot):
@@ -324,7 +350,8 @@ def format_usage(snapshot):
 
 
 def report(snapshot):
-    lines = [format_usage(snapshot)]
+    unavailable = unavailable_line(snapshot)
+    lines = [unavailable] if unavailable else [format_usage(snapshot)]
     if snapshot.get("reason"):
         lines.append("reason: " + snapshot["reason"])
     if snapshot.get("resets_at"):
@@ -381,6 +408,18 @@ def _reason(mark, snapshot):
     return "%s%s - %s" % (mark, until, detail)
 
 
+def _card_status(db, card_id):
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=5)
+        try:
+            row = conn.execute("select status from tasks where id = ?", (card_id,)).fetchone()
+            return row[0] if row else "?"
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return "?"
+
+
 def park_ready(db, board, snapshot, mark, warn_priority=None):
     actions = []
     for card in _ready_cards(db):
@@ -390,6 +429,8 @@ def park_ready(db, board, snapshot, mark, warn_priority=None):
         if not pool_parks(snapshot.get("level", ""), pool):
             continue
         reason = _reason(mark, snapshot)
+        if _card_status(db, card["id"]) != "ready":
+            continue
         with crew_stop.on_db(db):
             word, _output = crew_stop.park_card(card["id"], False, reason=reason)
         ok = word in ("block", "already parked")
@@ -477,7 +518,9 @@ def status_line():
     monitor = shared_monitor()
     if not monitor.config()["configured"]:
         return ""
-    return format_usage(monitor.snapshot())
+    snap = monitor.snapshot()
+    unavailable = unavailable_line(snap)
+    return unavailable or format_usage(snap)
 
 
 def command_text():

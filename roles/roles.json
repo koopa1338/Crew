@@ -70,6 +70,22 @@
   "max_window_failures": 8,
   "failure_window_calls": 25,
   "prompt_budget_tokens": 40000,
+  "usage_governor": {
+    "adapter": "opencode-go",
+    "provider": "opencode-go",
+    "credential": "oc_go",
+    "endpoint": "https://opencode.ai/inference/go/v1/usage",
+    "cache_seconds": 60,
+    "timeout_seconds": 5,
+    "rolling_warn": 70,
+    "rolling_hold": 90,
+    "weekly_warn": 70,
+    "weekly_hold": 90,
+    "warn_priority": 0
+  },
+  "model_catalog_url": {
+    "opencode-go": "https://opencode.ai/inference/go/v1/models"
+  },
   "allowance_pool": {
     "opencode-go": {
       "_default": "go",

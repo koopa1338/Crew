@@ -491,6 +491,29 @@ class Fetch(LineupCase):
             text = crew_lineup.preview(self.lineup([role(model="no-such-model-1")], name="offlinemodel"))
         self.assertNotIn("WARNING", text)
 
+    def test_preview_fetches_the_model_list_once_for_many_roles(self):
+        calls = []
+
+        def fake(_provider=None):
+            calls.append(_provider)
+            return {"deepseek-v4.1-flash", "subq-savant-1.4-free", "muse-ember-1.1-free"}
+
+        roles = [role("auditor", model="no-such-model-1"), role("fixer", model="also-missing-2"),
+                 role("writerx", model="missing-3")]
+        with mock.patch.object(crew_lineup, "_live_model_ids", fake):
+            text = crew_lineup.preview(self.lineup(roles, name="manyroles"))
+        self.assertEqual(1, len(calls))
+        self.assertIn("WARNING not on opencode-go: no-such-model-1", text)
+
+    def test_preview_says_once_when_the_model_list_is_unavailable(self):
+        roles = [role("auditor", model="no-such-model-1"), role("fixer", model="also-missing-2")]
+        with mock.patch.object(crew_lineup, "_live_model_ids", return_value=None), \
+                mock.patch.object(crew_lineup, "_catalog_urls",
+                                  return_value={"opencode-go": "https://example.invalid/models"}):
+            text = crew_lineup.preview(self.lineup(roles, name="offlinetwice"))
+        self.assertEqual(1, text.count("model list unavailable"))
+        self.assertNotIn("WARNING", text)
+
     def test_a_url_lineup_with_owner_sources_and_no_base_url_needs_nothing(self):
         base = "https://lineups.example/"
         self.remote({base + "plain.json": json.dumps({"inherit": {"env": "owner"}, "roles": [role()]}).encode()})

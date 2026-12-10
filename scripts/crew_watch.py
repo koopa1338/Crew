@@ -131,6 +131,8 @@ def check(db, tid, state_path, now, md=False):
         if reports and reports[-1][1] in ("done", "abandoned"):
             return "crew watch: %s already reported to you in chat." % task["id"], []
         parked = crew_card.parked_by_owner(db, task["id"])
+        if parked and crew_card.parked_by_usage(db, task["id"]):
+            return None
         if parked:              # the owner's own /crew-stop: said once here, never by the notifier
             return ("crew watch: card %s stopped by you - /crew-unstuck %s to continue." % (task["id"], task["id"]),
                     [(task["id"], "parked:%d" % parked)])

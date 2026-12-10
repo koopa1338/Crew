@@ -303,11 +303,16 @@ def allowance_pool(provider, model):
     """The allowance pool of one provider/model pair, or None when no mapping covers it.
 
     A model listed under a pool wins; an unlisted model of a mapped provider falls to that provider's
-    `_default` pool (the shipped opencode-go data lists only the free models and defaults the rest to
-    the one paid `go` pool). A leading "<provider>/" on the model id is dropped."""
+    `_default` pool (the shipped data lists only the free models and defaults the rest to
+    the one paid pool). A leading "<provider>/" on the model id is dropped, and supplies the
+    provider when the provider field is empty."""
     prov = str(provider or "").strip()
     mod = str(model or "").strip()
-    if not prov or not mod:
+    if not mod:
+        return None
+    if not prov and "/" in mod:
+        prov = mod.split("/", 1)[0].strip()
+    if not prov:
         return None
     pools = allowance_pools()
     mapping = pools.get(prov) or pools.get(prov.lower())
@@ -354,6 +359,9 @@ def profile_model(profile=None):
             if line.startswith("model:"):
                 rest = line[len("model:"):].strip()
                 if rest.startswith("{"):
+                    end = rest.find("}")
+                    if end > 0:
+                        rest = rest[:end + 1]
                     for part in rest.strip("{}").split(","):
                         k, _, v = part.partition(":")
                         if k.strip() == "provider":
@@ -364,6 +372,8 @@ def profile_model(profile=None):
                 block = True
                 continue
             if block:
+                if not line.strip():
+                    continue
                 if line[:1] not in (" ", "\t"):
                     break
                 k, _, v = line.strip().partition(":")
@@ -2609,7 +2619,9 @@ def owner_wait(db, card_id):
                           if data.get("decision") == "ask_owner" else "")
         elif kind == "proof_confirm":
             out["ask"] = "" if data.get("by") == OWNER_BY else out["ask"]
-        elif kind in ("blocked", "scheduled") and reason.startswith(OWNER_STOP_MARK):
+        elif kind in ("blocked", "scheduled") and reason.startswith((OWNER_STOP_MARK,) + USAGE_PARK_MARKS):
+            continue
+        elif kind == "scheduled" and not reason:
             continue
         elif kind in ("blocked", "block_loop_detected", "gave_up"):
             out = {"ask": "", "held": reason or kind}
@@ -2748,6 +2760,33 @@ def parked_by_usage(db, card_id):
     return _parked_event(db, card_id, USAGE_PARK_MARKS)
 
 
+def usage_hold_text(db, card_id):
+    """'held by the usage governor until <reset>' for a governor-held card, else ''."""
+    held = parked_by_usage(db, card_id)
+    if not held:
+        return ""
+    rest = held["reason"][len(held["mark"]):].strip()
+    until = rest.split(" - ", 1)[0].strip() if rest else ""
+    return "held by the usage governor until %s" % until if until else "held by the usage governor"
+
+
+def _governor_hold_blocks_resume(db, card_id, assignee="", provider="", model=""):
+    """True while the meter still parks this pool (or cannot be read): a governor hold is the
+    governor's to release, never /crew-resume's or /crew-unstuck's, until the meter clears."""
+    if not parked_by_usage(db, card_id):
+        return False
+    try:
+        import crew_usage
+        snap = crew_usage.shared_monitor().snapshot()
+    except Exception:  # noqa: BLE001 - an unreadable meter keeps the hold rather than releasing it by hand
+        return True
+    if not snap.get("enabled"):
+        return False
+    if not snap.get("active"):
+        return True
+    return crew_usage.pool_parks(snap.get("level", ""), card_pool(assignee, provider, model))
+
+
 def lift_block(card_id, profile=None, body=None):
     """Put a blocked or triaged card back in the queue. Returns {rc, out, status}.
 
@@ -2857,7 +2896,12 @@ def _unstuck_card(card_id, dry_run=False):
         return False, "no such card: %s" % card_id
     if not is_crew_body(row[4]):
         return False, "%s is not a crew card" % card_id
-    parked = row[2] == "scheduled" and parked_by_owner(kanban_db(), card_id)
+    db = kanban_db()
+    if parked_by_usage(db, card_id):
+        model, provider = card_pin(card_id)
+        if _governor_hold_blocks_resume(db, card_id, row[3] or "", provider, model):
+            return False, "%s is %s" % (card_id, usage_hold_text(db, card_id))
+    parked = row[2] == "scheduled" and parked_by_owner(db, card_id)
     if row[2] not in ("triage", "blocked") and not parked:
         return False, "%s is %s: nothing to unstick" % (card_id, row[2])
     if dry_run:
@@ -3099,7 +3143,8 @@ def resume_entries(board=None):
     """Every crew card across the live boards (just `board` when given) that is down and could be continued:
     [{board, id, title, status, kind, why, ask, command}], boards in live_boards() order, newest card first.
 
-    kind: "parked" - /crew-stop held it (parked_by_owner) and nothing else holds it; "needs-you" - an open
+    kind: "parked" - /crew-stop held it (parked_by_owner, no usage mark) and nothing else holds it; "usage-held" -
+    the usage governor holds it, listed under the governor's own reason; "needs-you" - an open
     coordinator or proof question (`ask`, checked before the park, so a question parked by /crew-stop stays the
     owner's), a park on top of a block (resuming it would skip that block), or triage; "blocked" - blocked for
     any other reason. Plain-bodied cards are never listed; a board that cannot be read is skipped."""
@@ -3124,7 +3169,8 @@ def resume_entries(board=None):
             entry = {"board": slug, "id": cid, "title": title or "", "status": status, "ask": "",
                      "command": "/crew-resume %s" % cid}
             wait = owner_wait(db, cid)
-            parked = parked_by_owner(db, cid)
+            held_usage = parked_by_usage(db, cid)
+            parked = parked_by_owner(db, cid) and not held_usage
             if status == "triage":
                 entry.update(kind="needs-you", why="the coordinator could not unstick it: in triage")
             elif wait["ask"]:
@@ -3132,6 +3178,8 @@ def resume_entries(board=None):
                                                                                  else ""), ask=wait["ask"])
             elif parked and wait["held"]:
                 entry.update(kind="needs-you", why="blocked before you stopped it: %s" % wait["held"][:100])
+            elif held_usage and not wait["ask"] and not wait["held"]:
+                entry.update(kind="usage-held", why=usage_hold_text(db, cid))
             elif parked:
                 entry.update(kind="parked", why="stopped by owner (/crew-stop)")
             elif status == "scheduled":
@@ -3173,6 +3221,8 @@ def resume_text(target=None, board=None, dry_run=False):
             with on_board(e["board"]):
                 done = unstuck_card(e["id"], dry_run)[1]
             lines.append("%s  %s" % (e["board"], done))
+        elif e["kind"] == "usage-held":
+            lines.append("held by the usage governor: %s  %s  %s  -> %s" % (e["board"], e["id"], e["why"], e["command"]))
         elif e["kind"] == "needs-you":
             lines.append("needs you: %s  %s  %s%s" % (e["board"], e["id"], e["why"],
                                                       (" - " + e["ask"]) if e["ask"] else ""))

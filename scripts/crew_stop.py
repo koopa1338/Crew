@@ -336,6 +336,8 @@ def park_card(card_id, dry, reason=None):
     """
     status = (q("select status from tasks where id = ?", (card_id,)) or [{"status": "?"}])[0]["status"]
     reason = reason or crew_card.owner_stop_reason(card_id)
+    if status == "running" and reason.startswith(crew_card.USAGE_PARK_MARKS):
+        return "not parked (running)", ""
     if crew_card.parked_by_owner(KANBAN_DB, card_id):
         return "already parked", ""
     if status in ("running", "ready"):

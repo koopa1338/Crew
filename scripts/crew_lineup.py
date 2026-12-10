@@ -755,21 +755,23 @@ def _template_fallbacks(role):
     (HERE_PKG) first - a profile's plugin copy has no configs source_dir that may point at an
     older checkout."""
     name = role if role in ("coordinator", "worker", "content", "verifier") else "worker"
-    for root in (HERE_PKG, package_dir() if _is_package(HERE_PKG) is False else HERE_PKG):
+    roots = [HERE_PKG]
+    if not _is_package(HERE_PKG):
         try:
-            text = open(os.path.join(root, "templates", "profiles", name,
-                                     "settings.conf"), encoding="utf-8").read()
+            roots.append(package_dir())
+        except LineupError:
+            pass
+    text = ""
+    for root in roots:
+        try:
+            with open(os.path.join(root, "templates", "profiles", name,
+                                   "settings.conf"), encoding="utf-8") as fh:
+                text = fh.read()
             break
         except OSError:
-            text = ""
-    else:
-        text = ""
+            continue
     if not text:
-        try:
-            text = open(os.path.join(package_dir(), "templates", "profiles", name,
-                                     "settings.conf"), encoding="utf-8").read()
-        except OSError:
-            return []
+        return []
     m = re.search(r"fallback_providers\s*=\s*(\[.*\])", text)
     if not m:
         return []
@@ -789,33 +791,76 @@ def _fallback_chain(role_name):
     return ["%s:%s" % (p, m) for p, m in _template_fallbacks(role_name)]
 
 
-def _live_model_ids():
-    """Live opencode-go model ids from the provider's model list, or None (offline/fail open)."""
-    req = urllib.request.Request("https://opencode.ai/inference/go/v1/models",
-                                 headers={"User-Agent": "crew-lineup"})
+_MODEL_CATALOG_CACHE = {}
+
+
+def _catalog_urls():
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+        urls = _shipped_roles().get("model_catalog_url")
+    except Exception:  # noqa: BLE001 - preview fails open without data
+        return {}
+    return urls if isinstance(urls, dict) else {}
+
+
+def _live_model_ids(provider=None):
+    prov = str(provider or "").strip()
+    if not prov:
+        return None
+    urls = _catalog_urls()
+    url = urls.get(prov) or urls.get(prov.lower())
+    if not url:
+        return None
+    if url in _MODEL_CATALOG_CACHE:
+        return _MODEL_CATALOG_CACHE[url]
+    req = urllib.request.Request(url, headers={"User-Agent": "crew-lineup"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read(256 * 1024).decode("utf-8"))
     except Exception:                                                    # noqa: BLE001 - fail open
+        _MODEL_CATALOG_CACHE[url] = None
         return None
     ids = data.get("data") if isinstance(data, dict) else None
     if not isinstance(ids, list):
+        _MODEL_CATALOG_CACHE[url] = None
         return None
-    return {str(x.get("id") or "").strip() for x in ids
-            if isinstance(x, dict) and str(x.get("id") or "").strip()}
+    out = {str(x.get("id") or "").strip() for x in ids
+           if isinstance(x, dict) and str(x.get("id") or "").strip()}
+    _MODEL_CATALOG_CACHE[url] = out
+    return out
 
 
-def _unknown_models(role):
-    """A warning suffix naming the role's models absent from the live opencode-go list ('' when live)."""
-    live = _live_model_ids()
+def _role_provider(role):
+    prov = str(role.get("provider") or "").strip()
+    if prov:
+        return prov
+    for p, _m in _template_fallbacks(role.get("name")):
+        if p:
+            return p
+    return ""
+
+
+def _unknown_models(role, live=None, warned=None):
     if live is None:
+        live = _live_model_ids(_role_provider(role))
+    if live is None:
+        if warned is not None and not warned and _role_provider(role) in _catalog_urls():
+            warned.append(True)
+            return " | model list unavailable"
         return ""
-    names = [role.get("model")] + [m for _p, m in _template_fallbacks(role.get("name"))]
+    prov = _role_provider(role)
+    names = [role.get("model")] + [m for p, m in _template_fallbacks(role.get("name")) if p == prov]
     missing = [n for n in names if n and n not in live]
-    return " | WARNING not on opencode-go: %s" % ", ".join(dict.fromkeys(missing)) if missing else ""
+    return " | WARNING not on %s: %s" % (prov, ", ".join(dict.fromkeys(missing))) if missing else ""
 
 
 def _preview(lu):
+    providers = []
+    for r in lu["roles"]:
+        p = _role_provider(r)
+        if p and p not in providers:
+            providers.append(p)
+    live_by_provider = {p: _live_model_ids(p) for p in providers}
+    warned = []
     lines = ["Lineup %s%s" % (lu["name"], (": " + lu["description"]) if lu["description"] else ""),
              "Source: %s" % lu.get("source", ""),
              "Writer roles (%d), plus the shipped coordinator and verifier:" % len(lu["roles"])]
@@ -829,7 +874,7 @@ def _preview(lu):
                       r.get("model") or "(template default)", r.get("provider") or "(template default)",
                       r.get("base_url") or "(none: the provider's own endpoint)",
                       ", ".join(_fallback_chain(r["name"])),
-                      _unknown_models(r)),
+                      _unknown_models(r, live=live_by_provider.get(_role_provider(r)), warned=warned)),
                   "artifact: %s" % r["artifact"], "proof: %s" % r["proof"]]
         if r["skills_extra"]:
             lines.append("skills_extra: %s" % ", ".join(r["skills_extra"]))

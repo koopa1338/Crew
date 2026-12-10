@@ -561,8 +561,14 @@ def _log_quota_failure(card, exc):
     try:
         path = os.path.join(HOME, "crew", "quota-errors.log")
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        text = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", str(exc))
+        text = re.sub(r"(?i)(authorization|api[_-]?key|access[_-]?token|token|secret|password)\s*[:=]\s*\S+",
+                      r"\1=[redacted]", text)
+        text = re.sub(r"(?i)\b(?:sk|oc|ghp|gho|xox[bpars])[-_][A-Za-z0-9_-]{8,}\b", "[redacted]", text)
+        text = re.sub(r"[A-Za-z0-9_-]{40,}", "[redacted]", text)
+        text = " ".join(text.split())[:300]
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write("%s card=%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), card, exc))
+            fh.write("%s card=%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), card, text))
     except Exception:
         pass
 
