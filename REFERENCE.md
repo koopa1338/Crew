@@ -66,11 +66,11 @@ run at any time.
 
 ## Commands
 
-Nine entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
+Eleven entries. `/crew` and `/crew-diagnose` are agent turns (the `crew` and `crew-diagnose` skills): a plugin
 command's handler can only return text and cannot start a turn, so a pass that needs the model is a
-skill. `/crew-status`, `/crew-graph`, `/crew-stop`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
+skill. `/crew-status`, `/crew-boards`, `/crew-graph`, `/crew-stop`, `/crew-resume`, `/crew-unstuck`, `/crew-safety`, `/crew-proof` and
 `/crew-lineup` are plugin commands, deterministic and free of any model call: the option is in the command
-name, so `/help` and the platform command menus list exactly these nine.
+name, so `/help` and the platform command menus list exactly these eleven.
 Everything else the owner once typed is gone: the coordinator loop heals, retries and asks, and the install
 and role checks are `python3 install.py --check [--profile NAME]` (`hermes plugins doctor crew` only validates
 that the plugin loads and registers; it reports nothing about roles, crons or profile drift).
@@ -86,9 +86,23 @@ that the plugin loads and registers; it reports nothing about roles, crons or pr
                            budget floor, assignee, skill, route pin) and a post_tool_call hook records the
                            origin, the brief, the units and the route. The turn ends at the card id;
                            the coordinator loop owns the card and crew_notify reports its ending
-- `/crew-status`           the crew cards in flight (newest eight), each as Title / ID / status / assignee,
+- `/crew-status [--board SLUG | --all]`  the crew cards in flight (newest eight) on the resolved board (a pinned board,
+                           `CREW_BOARD`, the board of this folder's Hermes project, else Hermes's current board), or on
+                           `--board SLUG`, or on every live board with `--all` (the board slug is the group header); each as
+                           Title / ID / status / assignee,
                            the coordinator's last decision, and `Needs you: <question>` when the card
                            is blocked on an `ask_owner` decision
+- `/crew-boards`           every live board: slug and display name, the Hermes project bound to it, the crew cards
+                           by status next to the plain cards, and the line `this directory -> <board> (<source>)`
+                           (source: pin, explicit, project, project-board, current). `crew_card.py boards [--json]`
+- `/crew-resume [<card id>|all] [--board SLUG] [--dry-run]`  one-step resume across boards. No argument lists every
+                           crew card that is down on any live board (plain cards never): board, id, title, status, why
+                           (parked by `/crew-stop`, blocked, a coordinator question for you, in triage) and the exact
+                           command to continue. A card id resumes that card on whichever board holds it, with the
+                           `/crew-unstuck` semantics (triage -> out of triage; blocked or parked -> `hermes kanban
+                           unblock`, never raw SQL). `all` resumes every card `/crew-stop` parked and only those: cards
+                           waiting on a decision of yours (a question, triage) print as `needs you`, other blocks as
+                           `not touched`. `--dry-run` only reports. `crew_card.py resume ...` is the same
 - `/crew-graph <card id|latest> [--watch N | --html [NAME]]`  one card's flow graph (layered box
                            nodes); `--watch N` renders two frames N seconds apart, `--html [NAME]` writes
                            the self-contained HTML (a bare file name, under the profile's `cache/scratch/`) plus its JSON and prints the absolute paths
@@ -103,7 +117,7 @@ that the plugin loads and registers; it reports nothing about roles, crons or pr
                            cards' work; `--dry-run` only reports. triage and review cards have no park verb in
                            the kernel and are reported NOT down. Open cards linked to the stopped one are named,
                            never followed silently
-- `/crew-unstuck <card id>`  a card the coordinator gave up on goes back in the queue: out of triage with
+- `/crew-unstuck <card id>`  one card, on whichever board holds it (the alias of `/crew-resume <card id>`): a card the coordinator gave up on goes back in the queue: out of triage with
                            no change (the kernel's `specify_triage_task`), or `hermes kanban unblock` (also how a parked card continues, with its whole history)
 - `/crew-safety [brave|safe]`  no argument shows the proof safety mode; `brave` sets `approvals.mode: off`
                            in the crew role profiles, `safe` restores what each had before

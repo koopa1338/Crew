@@ -6,19 +6,25 @@ The owner's surface is five entries:
                           the ask critically, asks numbered questions while any contract field is
                           missing and opens the card (kanban_create, guarded and completed by this
                           plugin) only once the contract is complete, then the turn ends.
-  /crew-status            the cards in flight, each with the coordinator's last decision and, when a
-                          card waits on the owner, its one question.
+  /crew-status [--board B | --all]  the cards in flight on this folder's board (or one board, or every board
+                          under its name), each with the coordinator's last decision and, when a card
+                          waits on the owner, its one question.
+  /crew-boards            every board: its Hermes project, crew cards by status, plain cards, and which
+                          board this folder lands on.
   /crew-graph <card>      one card's flow graph: terminal box graph, two frames apart (--watch), or an
                           HTML file (--html).
   /crew-stop [<card>]     park one card, or every open crew card: worker killed, card held, history kept
                           (--archive drops one card for good).
-  /crew-unstuck <card>    the owner's fallback when the coordinator gave up: a triage card leaves triage
+  /crew-resume [<card>|all] [--board B] [--dry-run]  no argument lists every card that is down on any board
+                          and why; a card id resumes it on whichever board holds it; all resumes every card
+                          /crew-stop parked and prints the ones that need the owner.
+  /crew-unstuck <card>    the same for one card (kept as an alias): a triage card leaves triage
                           unchanged, a blocked card (or one /crew-stop parked) is unblocked.
   /crew-diagnose [state]  a skill like the intake, so it runs in the invoking session's own turn: every
                           card in one board state with its id and reason, then how each would resume.
                           Read-only - it diagnoses, it never retries, unblocks or dispatches.
 
-The plugin commands (/crew-status, /crew-graph, /crew-stop, /crew-unstuck) are deterministic and make no model call, and
+The plugin commands (/crew-status, /crew-boards, /crew-graph, /crew-stop, /crew-resume, /crew-unstuck) are deterministic and make no model call, and
 each option is its own command, so the command list in /help and in every platform menu IS the option
 list. Install and role checks are not commands: `python3 <crew repo>/install.py --check [--profile P]`
 (`hermes plugins doctor` only validates that a plugin loads and registers; it prints nothing about roles,
@@ -63,8 +69,9 @@ def _default_home():
 
 HOME = os.environ.get("HERMES_HOME") or _default_home()
 HERE = os.path.dirname(os.path.abspath(__file__))
-USAGE = ("Usage: /crew <what you want>  (intake, asks its questions) | /crew-status"
-         " | /crew-graph <card id|latest> [--watch N | --html [PATH]] | /crew-stop [<card id>] [--archive] [--dry-run] | /crew-unstuck <card id>"
+USAGE = ("Usage: /crew <what you want>  (intake, asks its questions) | /crew-status [--board SLUG | --all] | /crew-boards"
+         " | /crew-graph <card id|latest> [--watch N | --html [PATH]] | /crew-stop [<card id>] [--archive] [--dry-run]"
+         " | /crew-resume [<card id>|all] [--board SLUG] [--dry-run] | /crew-unstuck <card id>"
          " | /crew-diagnose [state]  (read-only)")
 
 # One slash command per option: the option lives in the command name, so /crew-status takes no
@@ -75,14 +82,20 @@ USAGE = ("Usage: /crew <what you want>  (intake, asks its questions) | /crew-sta
 # so the first row is the most important crew option, and any surface that leads with /crew puts this
 # table right behind it (install.py CREW_MENU_ORDER is the same list, skills included).
 COMMANDS = [
-    ("crew-status", "status", "", "Crew cards in flight: the coordinator's last decision and any question for you"),
+    ("crew-status", "status", "[--board SLUG | --all]",
+     "Crew cards in flight: the coordinator's last decision and any question for you; --all walks every board"),
+    ("crew-boards", "overview", "",
+     "Every board: its Hermes project, its crew cards by status, and the board this folder lands on"),
     ("crew-graph", "graph", "<card id|latest> [--watch N | --html [NAME]]",
      "One card's flow graph: terminal box graph, two frames apart (--watch), or an HTML file (--html)"),
     ("crew-stop", "stop", "[<card id>] [--archive] [--dry-run]",
      "Park one card, or every open crew card: kill its worker, close its session, hold the card (/crew-unstuck "
      "continues it; --archive drops one for good)"),
+    ("crew-resume", "resume", "[<card id>|all] [--board SLUG] [--dry-run]",
+     "Continue parked cards on any board: no argument lists what is down and why, a card id resumes it, all resumes "
+     "every card /crew-stop parked"),
     ("crew-unstuck", "unstuck", "<card id>",
-     "Put a stuck or parked card back in the queue: out of triage with no change, or unblock it"),
+     "Put a stuck or parked card back in the queue: out of triage with no change, or unblock it (one card, any board)"),
     ("crew-safety", "safety", "[brave|safe]",
      "How careful unattended proof commands are: no argument shows the mode, brave stops asking, safe restores it"),
     ("crew-proof", "proof", "<card> <yes|brave>",
@@ -213,14 +226,60 @@ def _session_origin():
     return "%s:%s" % (platform, chat)
 
 
-def _cmd_status(_rest=""):
+def _cmd_status(rest=""):
     tool = _card_tool()
     if tool is None:
         return "crew_card.py not found - run install.py --check"
+    words = (rest or "").split()
+    board, all_boards, i = None, False, 0
+    while i < len(words):
+        if words[i] == "--all":
+            all_boards = True
+        elif words[i] == "--board" and i + 1 < len(words):
+            board, i = words[i + 1], i + 1
+        else:
+            return "Usage: /crew-status [--board SLUG | --all]"
+        i += 1
     try:
-        return tool.status_text()
+        return tool.status_text(board=board, all_boards=all_boards)
     except Exception as exc:  # noqa: BLE001 - a status read must never break the chat turn
         return "crew-status failed: %s" % exc
+
+
+def _cmd_boards(rest=""):
+    tool = _card_tool()
+    if tool is None:
+        return "crew_card.py not found - run install.py --check"
+    if (rest or "").strip():
+        return "Usage: /crew-boards"
+    try:
+        return tool.boards_text(tool.boards_report())
+    except Exception as exc:  # noqa: BLE001 - a board read must never break the chat turn
+        return "crew-boards failed: %s" % exc
+
+
+def _cmd_resume(rest=""):
+    """/crew-resume [<card id>|all] [--board B] [--dry-run] (crew_card.resume_text)."""
+    tool = _card_tool()
+    if tool is None:
+        return "crew_card.py not found - run install.py --check"
+    usage = "Usage: /crew-resume [<card id>|all] [--board SLUG] [--dry-run]"
+    words = (rest or "").split()
+    board, target, dry, i = None, None, False, 0
+    while i < len(words):
+        if words[i] == "--dry-run":
+            dry = True
+        elif words[i] == "--board" and i + 1 < len(words):
+            board, i = words[i + 1], i + 1
+        elif not words[i].startswith("-") and target is None:
+            target = words[i]
+        else:
+            return usage
+        i += 1
+    try:
+        return tool.resume_text(target, board=board, dry_run=dry)
+    except Exception as exc:  # noqa: BLE001 - a board call must never break the chat turn
+        return "crew-resume failed: %s" % exc
 
 
 # The one pass that walks the whole board rather than one card: (script, timeout seconds).
@@ -347,7 +406,7 @@ def _cmd_proof(rest):
 
 def _option_handler(action):
     """One slash command per option: the name carries the option, the text after it is its args."""
-    run = {"status": _cmd_status, "graph": _cmd_graph, "unstuck": _cmd_unstuck,
+    run = {"status": _cmd_status, "overview": _cmd_boards, "graph": _cmd_graph, "unstuck": _cmd_unstuck, "resume": _cmd_resume,
            "stop": lambda rest: _cmd_maintenance("stop", rest), "safety": _cmd_safety,
            "proof": _cmd_proof, "lineup": _cmd_lineup}[action]
 
