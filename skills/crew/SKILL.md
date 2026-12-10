@@ -241,6 +241,14 @@ refusal names the missing fields: ask the owner for exactly those through `clari
 with different artifacts go through `crew_plan(spec={...the plan object...})`
 instead (at most 6 children, never two writers on one artifact; the tool refuses an incomplete child).
 
+## Resuming cards (owner commands, no model)
+
+`/crew-boards` shows every board and where this folder lands; `/crew-status --all` groups cards by board.
+`/crew-resume` lists every crew card that is down on any board with why and the command to continue;
+`/crew-resume <card>` continues one wherever it lives; `/crew-resume all` continues the ones `/crew-stop` parked
+and names the ones that wait on the owner. `--dry-run` changes nothing. Never unblock anything yourself in the
+intake: point the owner at these.
+
 ## Never
 
 - Start the intake, ask contract questions or open a card on anything but a literal /crew turn (or, for
