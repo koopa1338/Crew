@@ -34,9 +34,14 @@ LIVE_BOARD = os.path.join(os.path.expanduser("~"), ".hermes", "kanban.db")
 class NoLiveBoardTests(unittest.TestCase):
     def test_the_module_was_imported_against_a_throwaway_db(self):
         # the invariant is "never the live board", not "exactly this temp path": whichever test
-        # module imports it first does the binding, and KANBAN_DB is read at import time.
+        # module imports it first does the binding, and KANBAN_DB is read at import time. The
+        # failure-policy module rebinds crew_heal.KANBAN_DB to its own throwaway board and
+        # creates it, so the file may exist - what matters is that it is never the live one.
         self.assertNotEqual(os.path.realpath(LIVE_BOARD), os.path.realpath(crew_heal.KANBAN_DB))
-        self.assertFalse(os.path.exists(crew_heal.KANBAN_DB))
+        self.assertNotIn(os.path.realpath(crew_heal.KANBAN_DB),
+                         (os.path.realpath(LIVE_BOARD),
+                          os.path.realpath(os.path.join(os.path.expanduser("~"), ".hermes", "kanban",
+                                                        "boards", "default", "kanban.db"))))
 
 
 class IsBlockerTests(unittest.TestCase):
@@ -192,8 +197,20 @@ class HealCardRoutingTests(unittest.TestCase):
         got = crew_heal.heal_card(self.card(last_failure_error="429 rate limit"), False)
         self.assertEqual(("dead_model", False), (got["class"], got["fixed"]))
 
-    def test_an_auth_error_is_not_a_model_wall(self):
-        self.assertIsNone(crew_heal.heal_card(self.card(last_failure_error="invalid api key"), False))
+    def test_an_auth_error_is_a_dead_key_not_a_model_wall(self):
+        # a dead credential blocks for the owner (heal_block_wall); in routing unit tests the
+        # block lane is replaced, so only the selection is asserted here (the lane's own
+        # behaviour is covered by the auth tests in test_crew_failure_policy.py).
+        calls = []
+
+        def auth(card, dry):
+            calls.append(card["id"])
+            return {"class": "auth", "card": card["id"], "action": "auth", "fixed": True}
+
+        with mock.patch.object(crew_heal, "heal_repeat", return_value=None):
+            got = crew_heal.heal_card(self.card(last_failure_error="invalid api key"), False)
+        self.assertIsNotNone(got)
+        self.assertEqual("auth", got["class"])
 
     def test_a_blocked_card_with_a_proof_command_gets_the_stale_check(self):
         with mock.patch.object(crew_card, "close_proof_command", return_value="true"):   # the card's snapshot

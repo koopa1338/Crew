@@ -197,8 +197,12 @@ class SettingsTests(unittest.TestCase):
         self.assertGreaterEqual(seen, 4, "coordinator, worker, content and verifier each list their toolsets")
 
     def test_every_shipped_template_runs_free_primary_on_opencode_go(self):
+        # The written chain drops a role's fallback_blocklist entries (subq-savant-1.4-free for
+        # worker/verifier/coordinator), so the expected chain is the template's minus the blocklist.
         want_fallbacks = [{"provider": "opencode-go", "model": "deepseek-v4.1-flash"},
                           {"provider": "opencode-go", "model": "subq-savant-1.4-free"}]
+        blocked = {role: {m for _p, m, _w in CI.crew_card.fallback_blocklist(role)}
+                   for role in CI.ROLE_ORDER}
         empty = tempfile.mkdtemp(prefix="crew-slim-no-overrides-")
         self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
         with mock.patch.dict(os.environ, {"CREW_TEMPLATE_OVERRIDES": empty}):
@@ -208,7 +212,8 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual("opencode-go", entries.get("model.provider"), role)
                 self.assertEqual("muse-ember-1.1-free", entries.get("model.default"), role)
                 self.assertNotIn("model.base_url", entries, role)
-                self.assertEqual(want_fallbacks, json.loads(entries.get("fallback_providers", "[]")), role)
+                want = [f for f in want_fallbacks if f["model"] not in blocked.get(role, ())]
+                self.assertEqual(want, json.loads(entries.get("fallback_providers", "[]")), role)
 
     def test_the_toolset_list_round_trips_through_hermes_config(self):
         cfg, saved = FakeConfig(), CI.h

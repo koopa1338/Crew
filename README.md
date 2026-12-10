@@ -375,6 +375,22 @@ Thresholds, endpoint, provider, credential row and user-agent are settings (`cre
 roles.json); the key itself stays in Hermes' credential pool and is never printed. Rollback: set the switch off, or
 revert the feature commit.
 
+### Failure policy
+
+How a wound is healed is data, not code: `failure_policy`, `fallback_blocklist` and `model_ceiling` in
+`roles/roles.json` (one accessor in `scripts/crew_card.py`; `crew.failure_policy.*` settings replace single keys).
+`blocker_words` still picks a held ready card up; `dead_model_words` (quota/rate/429/403) re-pins it;
+`auth_words` (401, unauthorized, invalid credential, invalid api key, no available entries) mean the provider's
+key is dead, so the card blocks for the owner `needs_input` ("provider credential rejected (<provider>): re-add
+the key, then /crew-resume") with one sanitized comment and no secret in the text. `escalation_repeats` (2) same-kind
+failures of `timeout`/`tool_error`/`spawn_failed` apply the deterministic `actions` mapping (`timeout` and
+`spawn_failed` block `transient`, `tool_error` blocks for the owner) without a model call; owner-parked and
+running cards are never touched. `wall_words` is the wall classification the repeats count. A model that must
+never be a role's fallback goes in `fallback_blocklist` (role -> provider/model + why): `install.py` drops it
+from the written chain and the lineup preview flags it. `model_ceiling` (role/task class -> max model class)
+refuses or overrides an expensive pin unless `--allow-expensive "<reason>"` is recorded on the card; the shipped
+ceiling is empty (no behaviour change). Rollback: empty/edit the data, or revert the feature commit.
+
 ## Lineups: specialised crews
 
 The default crew has two writers, `worker` and `content`. A **lineup** swaps them for roles of your own,

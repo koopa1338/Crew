@@ -92,5 +92,27 @@
       "free": ["muse-ember-1.1-free", "subq-savant-1.4-free"]
     }
   },
+  "failure_policy": {
+    "blocker_words": ["quota", "rate", "429", "403", "forbidden", "billing", "subscription", "auth(?!or\\b)", "access denied", "permission denied", "invalid api key"],
+    "dead_model_words": ["quota", "rate", "429", "403"],
+    "auth_words": ["401", "unauthorized", "invalid credential", "invalid api key", "no available entries"],
+    "escalation_repeats": 2,
+    "wall_words": {
+      "thrash": ["repeated tool failure"],
+      "quota": ["quota", "rate limit", "rate_limit", "rate_limited", "429", "billing", "subscription", "credits", "free-models-per-day"],
+      "auth": ["auth", "403", "forbidden", "invalid api key", "permission denied", "access denied"],
+      "timeout": ["timed out", "timeout", "timed_out"],
+      "spawn_failed": ["spawn", "no such file", "not found", "eacces"],
+      "tool_error": ["tool error", "traceback", "exception", "syntaxerror", "importerror", "typeerror", "valueerror"],
+      "proof_failed": ["proof", "verdict", "rc=1", "failed verification", "assert", "test failed"]
+    },
+    "actions": {"timeout": "block_transient", "tool_error": "block_owner", "spawn_failed": "block_transient"}
+  },
+  "fallback_blocklist": {
+    "worker": [{"provider": "opencode-go", "model": "subq-savant-1.4-free", "why": "answers HTTP 400 (must be string) to tool-result messages, wasting the fallback turn"}],
+    "verifier": [{"provider": "opencode-go", "model": "subq-savant-1.4-free", "why": "answers HTTP 400 (must be string) to tool-result messages, wasting the fallback turn"}],
+    "coordinator": [{"provider": "opencode-go", "model": "subq-savant-1.4-free", "why": "answers HTTP 400 (must be string) to tool-result messages, wasting the fallback turn"}]
+  },
+  "model_ceiling": {},
   "budget_note": "Every worker call carries the role prompt and tool list; install.py --check measures that first call per role from the newest kanban sessions and fails above prompt_budget_tokens. A card that hits its budget stops on 'Needs you: budget exhausted'; the writer does the work, it does not re-derive the design."
 }

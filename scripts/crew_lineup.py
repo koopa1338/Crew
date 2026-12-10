@@ -630,6 +630,7 @@ def _inherit_conf(v):
 def _settings(role):
     with open(os.path.join(package_dir(), "templates", "profiles", "worker", "settings.conf"), encoding="utf-8") as fh:
         lines = fh.read().splitlines()
+    blocklisted = _crew_card().fallback_blocklist(role["name"])
     subs = {"crew.role": role["name"], "platform_toolsets.cli": _conf_list(role["tools"])}
     for k in ("model", "provider", "base_url"):
         if role.get(k):
@@ -638,11 +639,24 @@ def _settings(role):
         subs["agent.max_turns"] = str(role["max_turns"])
     if role.get("skills_extra"):
         subs["skills_extra"] = _conf_list(role["skills_extra"])
+    if blocklisted:
+        kept = [(p, m) for p, m in _template_fallbacks("worker")
+                if not _crew_card().is_fallback_blocked(role["name"], p, m)]
+        subs["fallback_providers"] = json.dumps(
+            [{"provider": p, "model": m} for p, m in kept if m], separators=(",", ":"))
     for k in INHERIT_KEYS:
         subs["inherit." + k] = _inherit_conf(role["inherit"][k])
     out, done = [], set()
     for ln in lines:
         m = re.match(r"^([A-Za-z0-9_.]+)\s*=\s*(.*)$", ln)
+        if m and m.group(1) == "fallback_providers":
+            kept = [{k: v for k, v in item.items()}
+                    for item in json.loads(m.group(2).strip())
+                    if isinstance(item, dict) and item.get("model")
+                    and not _crew_card().is_fallback_blocked(role["name"], str(item.get("provider") or ""), str(item["model"]))]
+            out.append("fallback_providers = " + json.dumps(kept, separators=(",", ":")))
+            done.add("fallback_providers")
+            continue
         if m and m.group(1) in subs:
             out.append("%s = %s" % (m.group(1), subs[m.group(1)]))
             done.add(m.group(1))
@@ -791,6 +805,25 @@ def _fallback_chain(role_name):
     return ["%s:%s" % (p, m) for p, m in _template_fallbacks(role_name)]
 
 
+def _blocked_fallbacks(role_name):
+    """The shipped template's fallback entries this role's fallback_blocklist refuses, as [(provider, model)]."""
+    return [(p, m) for p, m in _template_fallbacks(role_name)
+            if _crew_card().is_fallback_blocked(role_name, p, m)]
+
+
+def _fallback_flag(role):
+    """The blocklist note for one preview role: every dropped entry with its why, '' when nothing is blocked."""
+    blocked = _blocked_fallbacks(role.get("name"))
+    if not blocked:
+        return ""
+    whys = {"%s:%s" % (p, m): w for p, m, w in _crew_card().fallback_blocklist(role.get("name"))}
+    parts = []
+    for p, m in blocked:
+        why = whys.get("%s:%s" % (p, m)) or whys.get(":%s" % m) or ""
+        parts.append("%s:%s%s" % (p, m, " (%s)" % why if why else ""))
+    return " | WARNING fallback blocklisted (dropped): %s" % ", ".join(parts)
+
+
 _MODEL_CATALOG_CACHE = {}
 
 
@@ -874,7 +907,8 @@ def _preview(lu):
                       r.get("model") or "(template default)", r.get("provider") or "(template default)",
                       r.get("base_url") or "(none: the provider's own endpoint)",
                       ", ".join(_fallback_chain(r["name"])),
-                      _unknown_models(r, live=live_by_provider.get(_role_provider(r)), warned=warned)),
+                      _unknown_models(r, live=live_by_provider.get(_role_provider(r)), warned=warned)
+                      + _fallback_flag(r)),
                   "artifact: %s" % r["artifact"], "proof: %s" % r["proof"]]
         if r["skills_extra"]:
             lines.append("skills_extra: %s" % ", ".join(r["skills_extra"]))

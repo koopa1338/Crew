@@ -1007,9 +1007,29 @@ def _read_conf_lines(conf_path):
     return out
 
 
-def _conf_entries(conf_path):
-    """The config.yaml keys of a settings.conf: every line except the installer's own directives."""
-    return [(k, v) for k, v in _conf_lines(conf_path) if not _installer_key(k)]
+def _conf_entries(conf_path, role=""):
+    """The config.yaml keys of a settings.conf: every line except the installer's own directives.
+
+    A `fallback_providers` value loses every entry the role's fallback_blocklist refuses, so the chain
+    this installer writes (and `--check` compares against) never carries a blocklisted model."""
+    entries = [(k, v) for k, v in _conf_lines(conf_path) if not _installer_key(k)]
+    if not role:
+        role = os.path.basename(os.path.dirname(os.path.abspath(str(conf_path))))
+    out = []
+    for key, val in entries:
+        if key == "fallback_providers":
+            try:
+                items = json.loads(str(val).strip())
+            except ValueError:
+                items = None
+            if isinstance(items, list):
+                kept = [item for item in items
+                        if not (isinstance(item, dict) and item.get("model")
+                                and crew_card.is_fallback_blocked(role, str(item.get("provider") or ""),
+                                                                  str(item["model"])))]
+                val = json.dumps(kept, separators=(",", ":"))
+        out.append((key, val))
+    return out
 
 
 def _conf_list(conf_path, key):
@@ -1051,7 +1071,7 @@ def settings_problems(profile, role, tpl):
     fallback_providers, or with Slack left on is not the role the card contract assumes.
     """
     conf = os.path.join(tpl, "settings.conf")
-    entries = [(k, role if k == "crew.role" else v) for k, v in _conf_entries(conf)]
+    entries = [(k, role if k == "crew.role" else v) for k, v in _conf_entries(conf, role)]
     have = _cfg_many(profile, [k for k, _v in entries])
     return ["%s = %s, want %s" % (key, (have[key] or "unset").strip(), want)
             for key, want in entries if _canon(have[key]) != _canon(want)] + _override_lines(conf)[1]
@@ -1739,11 +1759,11 @@ def _whole_section(key, val):
     return "." not in key and val.strip()[:1] in ("[", "{")
 
 
-def _apply_settings(profile, conf_path):
+def _apply_settings(profile, conf_path, role=""):
     """Apply key = value lines from a template settings file with `hermes config set` (Hermes's own writer); a value
     that replaces a whole section is set with --force. Returns (keys changed, failures): a failed set is a failed step,
     and its key is not in the changed list, so the next check still reports it."""
-    entries = _conf_entries(conf_path)
+    entries = _conf_entries(conf_path, role)
     have = _cfg_many(profile, [k for k, _v in entries])
     changed, failed = [], []
     for key, val in entries:
@@ -2014,7 +2034,7 @@ def step_profiles(source_profile, prefix, apply, no_profiles=False):
         # Provisioned first: `plugins enable crew` (a bare profile does not have it yet) adds the crew toolset to every
         # platform list, so the settings applied after it are what stays (platform_toolsets.slack = []).
         provisioned, failed = _provision_role_profile(name, home, tpl, resolve_profile_home(source_profile), owned)
-        keys, bad = _apply_settings(name, os.path.join(tpl, "settings.conf"))
+        keys, bad = _apply_settings(name, os.path.join(tpl, "settings.conf"), role)
         failed += bad
         for problem in _override_lines(os.path.join(tpl, "settings.conf"))[1]:
             print("  override %s" % problem)

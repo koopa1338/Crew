@@ -204,6 +204,26 @@ paid usage wall never re-pins to another paid sibling of the spent pool, it re-p
 when the role allows it, else the card blocks `transient` until the allowance resets. Providers without a
 pool mapping keep the previous behaviour.
 
+### Failure policy
+
+The heal lanes are data in `roles.json` (`crew_card.failure_policy()`, with `crew.failure_policy.*` settings
+replacing single keys: comma lists for word lists, an integer for the repeats, `...actions.<kind>` for one
+action). `blocker_words` picks a held ready card up (`is_blocker`); `dead_model_words` (quota/rate/429/403)
+still routes to `heal_dead_model`. `auth_words` (401, unauthorized, invalid credential, invalid api key, no
+available entries) is the dead-key lane: `crew_heal.heal_block_wall` blocks the card `needs_input` with
+"provider credential rejected (<provider>): re-add the key, then /crew-resume <card>", one sanitized comment,
+and no error body or key-shaped string; `heal_stamp("auth")` makes a second pass a no-op. After
+`escalation_repeats` (2) same-kind failures (`repeat_chain` over `wall_words`), `heal_repeat` applies
+`failure_policy.actions`: `timeout` -> `block_transient` (the reason names the signature and says to raise the
+card's max runtime or split it), `tool_error` -> `block_owner` with the sanitized tool signature,
+`spawn_failed` -> `block_transient`. Owner-parked and running cards are never touched; an unknown action is
+left to the coordinator. `fallback_blocklist` (role -> [{provider, model, why}]) drops a model from the
+fallback chain `install.py` writes (and `--check` compares) and flags it in the lineup preview; an empty
+blocklist changes nothing. `model_ceiling` (role or task class -> a `model_class` name from roles.json)
+refuses a pin above the ceiling in `contract_gaps`/`finish_card` unless `--allow-expensive "<reason>"` is
+passed, recorded as an `expensive_pin` card event; the shipped ceiling is empty. Rollback: edit/empty the data
+(or set the `crew.failure_policy.*` overrides), or revert the feature commit.
+
 ## Boards
 
 The board a crew command acts on is the first of: a pinned `HERMES_KANBAN_DB` / `KANBAN_DB`; an explicit

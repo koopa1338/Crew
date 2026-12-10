@@ -329,6 +329,157 @@ def allowance_pool(provider, model):
     return default if isinstance(default, str) and default.strip() else None
 
 
+def failure_policy():
+    """The `failure_policy` data of roles.json, with `crew.failure_policy.*` settings replacing single keys.
+
+    blocked/dead-model/auth word lists, the escalation repeat count, the wall words and the per-kind
+    heal actions live here as data so the shipped values are the behaviour until an owner edits them.
+    A settings scalar replaces one key: a comma list for a word list, an integer for the repeats, and
+    `crew.failure_policy.actions.<kind>` for one action."""
+    declared = roles_defaults().get("failure_policy")
+    out = dict(declared) if isinstance(declared, dict) else {}
+    for key in ("blocker_words", "dead_model_words", "auth_words"):
+        try:
+            value = config_value("failure_policy." + key)
+        except Exception:  # noqa: BLE001 - a bad settings file must not stop the heal
+            value = None
+        if value is not None:
+            out[key] = [word.strip() for word in str(value).split(",") if word.strip()]
+    try:
+        value = config_value("failure_policy.escalation_repeats")
+    except Exception:  # noqa: BLE001
+        value = None
+    if value is not None:
+        try:
+            out["escalation_repeats"] = int(str(value).strip())
+        except ValueError:
+            pass
+    actions = dict(out.get("actions") or {}) if isinstance(out.get("actions"), dict) else {}
+    for kind in ("timeout", "tool_error", "spawn_failed"):
+        try:
+            value = config_value("failure_policy.actions." + kind)
+        except Exception:  # noqa: BLE001
+            value = None
+        if value:
+            actions[kind] = str(value).strip()
+    if actions:
+        out["actions"] = actions
+    return out
+
+
+def fallback_blocklist(role=None):
+    """The `fallback_blocklist` data of roles.json: [(provider, model, why)] that must not be used as a
+    fallback for one role (every role's list when `role` is None).
+
+    Entries are {"provider", "model", "why"} dicts, or "provider/model" / bare model strings."""
+    declared = roles_defaults().get("fallback_blocklist")
+    if not isinstance(declared, dict):
+        return [] if role else {}
+
+    def entries(raw):
+        out = []
+        for item in raw or []:
+            if isinstance(item, dict) and str(item.get("model") or "").strip():
+                out.append((str(item.get("provider") or "").strip(),
+                            str(item["model"]).strip(), str(item.get("why") or "").strip()))
+            elif isinstance(item, str) and item.strip():
+                prov, _, model = item.strip().partition("/")
+                out.append((prov.strip(), (model or prov).strip(), ""))
+        return out
+
+    if role:
+        return entries(declared.get(str(role).strip().lower()))
+    return {str(name).strip().lower(): entries(raw) for name, raw in declared.items()}
+
+
+def is_fallback_blocked(role, provider, model):
+    """True when provider/model is on this role's fallback blocklist (a bare model blocks any provider)."""
+    mod = str(model or "").strip().lower()
+    prov = str(provider or "").strip().lower()
+    if not mod:
+        return False
+    for blocked_prov, blocked_model, _why in fallback_blocklist(role):
+        if blocked_model.lower() == mod and (not blocked_prov or not prov
+                                             or blocked_prov.lower() == prov):
+            return True
+    return False
+
+
+def sanitize_text(text, limit=300):
+    """One line of text with credential-shaped values redacted (the quota log's redaction, shared)."""
+    value = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", str(text or ""))
+    value = re.sub(r"(?i)(authorization|api[_-]?key|access[_-]?token|token|secret|password)\s*[:=]\s*\S+",
+                   r"\1=[redacted]", value)
+    value = re.sub(r"(?i)\b(?:sk|oc|ghp|gho|xox[bpars])[-_][A-Za-z0-9_-]{8,}\b", "[redacted]", value)
+    value = re.sub(r"[A-Za-z0-9_-]{40,}", "[redacted]", value)
+    return " ".join(value.split())[:limit]
+
+
+def known_model_classes():
+    """Every model class named in the shipped data (role entries' model_class plus the ceiling's names)."""
+    names = {str(r.get("model_class") or "").strip().lower() for r in role_entries()}
+    ceiling = roles_defaults().get("model_ceiling")
+    if isinstance(ceiling, dict):
+        names |= {str(v).strip().lower() for v in ceiling.values() if str(v or "").strip()}
+    return sorted(n for n in names if n)
+
+
+def model_class_rank(name):
+    """A model class's rank among the classes the data names (alphabetical: cheap below strong), or None."""
+    classes = known_model_classes()
+    name = str(name or "").strip().lower()
+    return classes.index(name) if name in classes else None
+
+
+def model_ceiling():
+    """The `model_ceiling` data of roles.json: {role or task class: max model class}. Empty = no ceiling."""
+    declared = roles_defaults().get("model_ceiling")
+    if not isinstance(declared, dict):
+        return {}
+    return {str(k).strip().lower(): str(v).strip().lower()
+            for k, v in declared.items() if str(k or "").strip() and str(v or "").strip()}
+
+
+def ceiling_for(role="", task_class=""):
+    """(key, max class) the ceiling under `role` or `task_class` names, else (None, None)."""
+    ceiling = model_ceiling()
+    for key in (str(role or "").strip().lower(), str(task_class or "").strip().lower()):
+        if key and ceiling.get(key):
+            return key, ceiling[key]
+    if ceiling.get("default"):
+        return "default", ceiling["default"]
+    return None, None
+
+
+def model_class_of(provider, model, role=""):
+    """The model class of a pin: its allowance pool decides (a non-free pool is the strong class, the
+    free pool the cheap one); an unmapped model takes its role's class."""
+    pool = allowance_pool(provider, model)
+    classes = known_model_classes()
+    if pool == "free" and "cheap" in classes:
+        return "cheap"
+    if pool and pool != "free" and "strong" in classes:
+        return "strong"
+    return str(role_entry(role).get("model_class") or "").strip().lower()
+
+
+def pin_ceiling_refusal(role="", task_class="", model_class="", allow_reason=""):
+    """'' when a pin of `model_class` may stand for this role/task class, else the refusal naming the ceiling.
+
+    No ceiling data, an unknown class on either side, or a recorded `--allow-expensive` reason lets the
+    pin stand (the caller records the reason as a card event)."""
+    if str(allow_reason or "").strip():
+        return ""
+    key, ceiling = ceiling_for(role, task_class)
+    if not key:
+        return ""
+    rank, cap = model_class_rank(model_class), model_class_rank(ceiling)
+    if rank is None or cap is None or rank <= cap:
+        return ""
+    return ("pin refused: model class %s is above the %s ceiling %s (roles.json model_ceiling); "
+            "pass --allow-expensive \"<reason>\" to pin anyway" % (model_class, key, ceiling))
+
+
 def profile_model(profile=None):
     """(provider, model) the profile itself runs, read from its config.yaml `model:` block only.
 
@@ -1000,6 +1151,11 @@ def contract_gaps(c, allow_no_proof=False):
         gaps.append("Verify (proof or independent)")
     if len(str(c.get("inputs") or "")) > INPUTS_MAX:
         gaps.append("Inputs (pasted text over %d characters: ask the owner for a file path instead)" % INPUTS_MAX)
+    refusal = pin_ceiling_refusal(c.get("role"), role_task_class(c.get("role")),
+                                  model_class_of(c.get("provider"), c.get("model"), c.get("role")),
+                                  c.get("allow_expensive"))
+    if refusal and (c.get("model") or c.get("provider")):
+        gaps.append(refusal)
     return gaps
 
 
@@ -1843,8 +1999,20 @@ def finish_card(card_id, c, assignee, env=None, pick=None, pinned=False):
     if c.get("route") and pick is None and not pinned:
         pick = route_pick(role_task_class(c.get("role")), c.get("title") or c.get("goal") or "", profile=assignee)
     if pick:
-        apply_route(card_id, pick, pin=not pinned)
-        res["route"] = pick
+        key, ceiling = ceiling_for(c.get("role"), role_task_class(c.get("role")))
+        cls = model_class_of(pick.get("provider"), pick.get("model"), c.get("role"))
+        if pin_ceiling_refusal(c.get("role"), role_task_class(c.get("role")), cls, c.get("allow_expensive")):
+            res["ceiling_refused"] = pin_ceiling_refusal(c.get("role"), role_task_class(c.get("role")),
+                                                         cls, c.get("allow_expensive"))
+        else:
+            apply_route(card_id, pick, pin=not pinned)
+            res["route"] = pick
+            if key and str(c.get("allow_expensive") or "").strip():
+                _append_card_event(card_id, "expensive_pin", {
+                    "provider": pick.get("provider"), "model": pick.get("model"),
+                    "model_class": cls, "ceiling_key": key, "ceiling": ceiling,
+                    "reason": str(c["allow_expensive"]).strip()[:200],
+                    "by": current_profile(), "ts": time.time()})
     # The intake's `Proof mode:` / `Proof approved:` lines are model-written, so they are honoured only when the
     # command would not be flagged in safe mode. A flagged command records no consent here: it runs only through
     # the owner's /crew-proof answer. This is what stops a prompt-injected intake from writing brave or an approval.
@@ -3830,6 +3998,8 @@ def main():
     o.add_argument("--budget", type=int, default=None)
     o.add_argument("--parent", action="append", default=[])
     o.add_argument("--allow-no-proof-cmd", action="store_true")
+    o.add_argument("--allow-expensive", default=None, metavar="REASON",
+                   help="record a reason and pin a model above the role's model_ceiling anyway")
     o.add_argument("--dry-run", action="store_true")
     o.add_argument("--json", action="store_true")
     p = sub.add_parser("plan")
@@ -3932,6 +4102,7 @@ def run_command(args):
                      "model", "provider", "route", "verify", "proof_mode")}
             spec["budget"] = args.budget
             spec["origin"] = args.origin
+            spec["allow_expensive"] = args.allow_expensive
             res = open_card(spec, dry_run=args.dry_run, allow_no_proof=args.allow_no_proof_cmd,
                             parents=args.parent)
             print(json.dumps(res, indent=1) if args.json else
