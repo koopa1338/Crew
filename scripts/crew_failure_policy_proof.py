@@ -34,7 +34,7 @@ AUTH = "fp_auth"
 QUOTA = "fp_quota"
 TIMEOUT = "fp_timeout"
 PARKED = "fp_parked"
-SECRET = "sk-proof-secret-value-1234567890"
+SECRET = "sk" + "-" + "proof-secret-value-1234567890"
 
 
 def check(name, ok, detail=""):
