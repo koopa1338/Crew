@@ -678,19 +678,8 @@ def profile_homes():
 
 
 def load_roles():
-    """Role definitions from roles.json (installed copy first, then the package source)."""
-    env_home = os.path.abspath(os.environ.get("HERMES_HOME") or base_home())
-    candidates = [os.path.join(env_home, "roles", "crew", "roles.json"),
-                  os.path.join(os.path.dirname(HERE), "roles", "roles.json")]
-    candidates += [os.path.join(h, "roles", "crew", "roles.json") for h in profile_homes()]
-    data = None
-    for path in candidates:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            break
-        except Exception:
-            continue
+    """Role definitions from roles.json (the profile copy layered over the shipped one)."""
+    data = crew_card.roles_defaults()
     by_name = {}
     for r in (data or {}).get("roles", []) if isinstance(data, dict) else []:
         if isinstance(r, dict) and r.get("name"):

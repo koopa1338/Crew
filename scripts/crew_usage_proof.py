@@ -223,6 +223,30 @@ def main():
                 os.environ[key] = value
         shutil.rmtree(scratch, ignore_errors=True)
 
+    scratch_home = tempfile.mkdtemp(prefix="crew-usage-proof-home-")
+    try:
+        roles_dir = os.path.join(scratch_home, "roles", "crew")
+        os.makedirs(roles_dir)
+        with open(os.path.join(roles_dir, "roles.json"), "w", encoding="utf-8") as fh:
+            json.dump({"roles": [{"name": "coordinator", "kind": "coordinator"},
+                                 {"name": "worker", "kind": "writer"},
+                                 {"name": "verifier", "kind": "verifier"}]}, fh)
+        previous_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = scratch_home
+        try:
+            settings = crew_usage.load_settings()
+        finally:
+            if previous_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = previous_home
+        check("a profile roles.json without usage_governor still reads the shipped adapter",
+              bool(str(settings.get("adapter") or "").strip())
+              and bool(str(settings.get("endpoint") or "").strip()),
+              "adapter=%s endpoint=%s" % (settings.get("adapter"), settings.get("endpoint")))
+    finally:
+        shutil.rmtree(scratch_home, ignore_errors=True)
+
     joined = "\n".join(FAILS)
     check("no credential value or authorization header was printed", FAKE_KEY not in joined and "Bearer" not in joined)
     if FAILS:

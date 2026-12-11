@@ -547,17 +547,39 @@ def card_pool(assignee, provider, model):
     return pool
 
 
+_ROLES_MERGE_KEYS = ("allowance_pool", "failure_policy", "usage_governor",
+                     "fallback_blocklist", "model_ceiling", "model_catalog_url")
+
+
+def _load_roles_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def roles_defaults():
-    for path in (os.path.join(hermes_home(), "roles", "crew", "roles.json"),
-                 os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "roles", "roles.json")):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            continue
-    return {}
+    shipped_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "roles", "roles.json")
+    merged = _load_roles_file(shipped_path)
+    profile = _load_roles_file(os.path.join(hermes_home(), "roles", "crew", "roles.json"))
+    if merged is None:
+        return profile or {}
+    if profile is None:
+        return merged
+    out = dict(merged)
+    for key, value in profile.items():
+        shipped_value = merged.get(key)
+        if (key in _ROLES_MERGE_KEYS and isinstance(value, dict)
+                and isinstance(shipped_value, dict)):
+            combined = dict(shipped_value)
+            combined.update(value)
+            out[key] = combined
+        else:
+            out[key] = value
+    return out
 
 
 def _role_kind(r):
