@@ -229,7 +229,7 @@ class RolesJsonTests(CardTestCase):
 
     def test_non_integer_values_fall_back_to_the_module_constants(self):
         self.write("roles/crew/roles.json",
-                   json.dumps({"budget_floor_tokens": "not-an-int",
+                   json.dumps({"budget_floor_tokens": "not-an-int", "default_budget_tokens": "not-an-int",
                                "roles": [{"name": "worker", "budget_tokens": "x"}]}))
         self.assertEqual(crew_card.BUDGET_FLOOR, crew_card.budget_floor())
         self.assertEqual(crew_card.DEFAULT_BUDGET, crew_card.default_budget("worker"))
