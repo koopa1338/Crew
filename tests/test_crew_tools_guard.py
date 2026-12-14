@@ -51,7 +51,7 @@ class RegisterTests(unittest.TestCase):
         ctx = FakeCtx()
         P.register(ctx)
         self.assertEqual(sorted(TOOLS), sorted(t["name"] for t in ctx.tools))
-        self.assertEqual({"crew"}, {t["toolset"] for t in ctx.tools})
+        self.assertEqual({"crew", "crew_intake"}, {t["toolset"] for t in ctx.tools})
 
     def test_a_failing_tools_script_does_not_stop_register(self):
         ctx = FakeCtx()

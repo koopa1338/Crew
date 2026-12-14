@@ -457,7 +457,7 @@ roles/briefs/*.md      one short contract brief per role
 skills/crew/           the intake skill behind /crew
 skills/crew-verifier/  verification checklist skill
 skills/crew-role-worker/ + crew-role-content/  what a writer card is forced to load
-scripts/crew_tools.py  the `crew` toolset the roles call: crew_verdict, crew_progress, crew_proof_check, crew_lesson, crew_plan, crew_diagnose
+scripts/crew_tools.py  the `crew` toolset the roles call (crew_plan and crew_proof_check are in `crew_intake`, owner and coordinator only): crew_verdict, crew_progress, crew_proof_check, crew_lesson, crew_plan, crew_diagnose
 scripts/crew_lineup.py  lineups: find, validate, preview, fetch/save, build the overlay, the lineup.json state
 scripts/crew_card.py   open a card from a contract, plan a parent with child cards, run a verdict
 scripts/crew_coordinator.py    the coordinator loop: one pass per dispatch tick over the board's events (heal, decide, ask the owner)

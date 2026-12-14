@@ -32,6 +32,8 @@ RESERVED_ROLES = ("coordinator", "verifier", "all")
 TASK_CLASSES = ("code", "write", "review")
 DEFAULT_TOOLSETS = ("terminal", "file", "web", "kanban", "crew")
 FORCED_TOOLSETS = ("kanban", "crew")
+# Never on a lineup role: crew_plan / crew_proof_check are the intake's (owner and coordinator profiles only).
+INTAKE_ONLY_TOOLSETS = ("crew_intake",)
 MAX_ROLES = 12
 MAX_JSON = 256 * 1024
 MAX_FILE = 64 * 1024
@@ -546,6 +548,10 @@ def _validate(data, default_name, files_root, sources=None):
                 errs.append("%s: %s must be a list of toolset names (^[a-z0-9_-]+$)" % (label, k))
                 v = []
             n[k] = list(v)
+        for t in n["toolsets"]:
+            if t in INTAKE_ONLY_TOOLSETS:
+                errs.append("%s: toolsets may not add %r (intake tools belong to the owner and coordinator)" % (label, t))
+        n["toolsets"] = [t for t in n["toolsets"] if t not in INTAKE_ONLY_TOOLSETS]
         for t in n["no_toolsets"]:
             if t in FORCED_TOOLSETS:
                 errs.append("%s: no_toolsets may not remove %r (crew cards need kanban and crew)" % (label, t))
@@ -732,7 +738,7 @@ def _patch_settings(text, role, template, subs):
             done.add(m.group(1))
         elif m and m.group(1) == "agent.disabled_toolsets" and role.get("tools"):
             cur = [t.strip() for t in m.group(2).strip().strip("[]").split(",") if t.strip()]
-            out.append("agent.disabled_toolsets = " + _conf_list([t for t in cur if t not in role["tools"]]))
+            out.append("agent.disabled_toolsets = " + _conf_list([t for t in cur if t not in role["tools"] or t in INTAKE_ONLY_TOOLSETS]))
         else:
             out.append(ln)
     out += ["%s = %s" % (k, v) for k, v in subs.items() if k not in done]

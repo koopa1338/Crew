@@ -230,7 +230,7 @@ class RegisterTests(ToolTestCase):
         calls = []
         crew_tools.register_tools(types.SimpleNamespace(register_tool=lambda **kw: calls.append(kw)))
         self.assertEqual(6, len(calls))
-        self.assertEqual({"crew"}, {c["toolset"] for c in calls})
+        self.assertEqual({"crew", "crew_intake"}, {c["toolset"] for c in calls})
         for c in calls:
             self.assertTrue(callable(c["handler"]) and callable(c["check_fn"]) and c["check_fn"]())
             for key in ("name", "description", "parameters"):

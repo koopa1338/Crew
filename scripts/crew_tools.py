@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The crew functions the model used to reach through a shell line, as Hermes tools (toolset `crew`).
+"""The crew functions the model used to reach through a shell line, as Hermes tools (toolsets `crew` and `crew_intake`).
 
 A tool call carries typed arguments: nothing for the model to quote, and the guards match a name instead of
 regex-ing a command string apart. Each handler calls the function the CLI subcommand calls (crew_card.run_verdict,
@@ -22,6 +22,10 @@ import crew_safety  # noqa: E402 - the proof check and the safety mode
 
 log = logging.getLogger(__name__)
 TOOLSET = "crew"
+# Intake-only tools: a separate toolset so every role profile but the owner/coordinator can disable it
+# (agent.disabled_toolsets = [..., crew_intake]); the worker tools stay in `crew`.
+INTAKE_TOOLSET = "crew_intake"
+INTAKE_TOOLS = frozenset({"crew_plan", "crew_proof_check"})
 VERIFIER_ROLE = "verifier"
 
 
@@ -215,7 +219,7 @@ def register_tools(ctx):
     for name, handler in HANDLERS.items():
         schema = SCHEMAS[name]
         try:
-            ctx.register_tool(name=name, toolset=TOOLSET, schema=schema, handler=handler,
+            ctx.register_tool(name=name, toolset=INTAKE_TOOLSET if name in INTAKE_TOOLS else TOOLSET, schema=schema, handler=handler,
                               description=schema["description"], check_fn=_present)
             done.append(name)
         except Exception:  # noqa: BLE001 - the others still register
