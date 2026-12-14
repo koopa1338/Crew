@@ -136,6 +136,10 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     crew_usage.ADAPTERS["acme"] = AcmeUsageAdapter()
+    # crew ships no allowance pools; the proof's cards are pinned to a paid acme model, which WARN parks only when
+    # a pool maps it as paid
+    _defaults = crew_card.roles_defaults
+    crew_card.roles_defaults = lambda: dict(_defaults(), allowance_pool={"acme": {"_default": "paid", "free": ["acme-free-1"]}})
     scratch = tempfile.mkdtemp(prefix="crew-usage-proof-")
     db = os.path.join(scratch, "kanban.db")
     old_env = {key: os.environ.get(key) for key in ("HERMES_KANBAN_DB", "KANBAN_DB", "HERMES_HOME")}
