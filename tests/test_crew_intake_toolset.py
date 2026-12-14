@@ -80,6 +80,11 @@ class Deferral(unittest.TestCase):
         self.assertIn("kanban_request_changes", lst(conf("worker"), "tools.tool_search.defer"))
         self.assertNotIn("tool_search.defer", conf("coordinator"))
 
+    def test_the_bridge_is_switched_on_where_tools_are_deferred(self):
+        # a bare role profile is created with tools.tool_search.enabled off, which never activates the bridge
+        for r in ("worker", "content", "verifier"):
+            self.assertIn("\ntools.tool_search.enabled = on\n", conf(r), r)
+
     def test_tool_search_not_turned_off(self):
         for r in ("worker", "content", "verifier"):
             self.assertNotRegex(conf(r), r"tool_search\.enabled\s*=\s*off")
