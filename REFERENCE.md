@@ -220,8 +220,22 @@ on any skill under the plugin's `skills/` in every profile. The lessons file its
 
 `scripts/crew_usage.py` reads a provider meter through a small adapter, caches the
 sanitized answer for about 60 seconds, and fails open on timeout, HTTP error, unreadable JSON or a missing key.
-The shipped roles.json configures no governor and no pools: the crew runs on Anthropic, which has no usage meter
-endpoint, so the governor is inactive unless an owner configures `usage_governor` and an adapter.
+Three adapters ship (`crew.usage_adapter`, default `hermes`):
+
+- `hermes`: provider independent. The account limits Hermes itself reads for the provider
+  (`agent.account_usage.fetch_account_usage`: Anthropic subscription session and week windows, Codex, OpenRouter,
+  any provider plugin's usage hook), with Hermes' own credentials. The provider is `crew.usage_provider`, else the
+  coordinator profile's. A window labelled week is the weekly meter, the others the rolling one; model-family
+  windows (Opus week) are ignored. A provider without a meter fails open.
+- `anthropic`: Console API keys. The rolling meter is the key's `anthropic-ratelimit-*` headers from a one-token
+  probe through the anthropic SDK (`crew.usage_probe_model`, default `claude-haiku-5-5`). An OAuth token or a 429
+  without those headers is unreadable, never a HOLD. Weekly comes from the ledger when weekly caps are set.
+- `ledger`: owner caps on what this install's sessions spent, summed from every profile's `state.db`
+  (`crew.usage_rolling_tokens`, `usage_weekly_tokens`, `usage_rolling_usd`, `usage_weekly_usd`,
+  `usage_rolling_hours` default 5, `usage_cache_read_weight` default 0.1). No cap set: inactive.
+
+A third-party adapter registers in `crew_usage.ADAPTERS` with `read(config, key)` (or the legacy
+`fetch(endpoint, key, timeout, opener, user_agent)`) and `needs_credential = False` when it reads no key.
 Rolling and weekly levels use separate settings (`crew.usage_rolling_warn/hold`, `crew.usage_weekly_warn/hold`;
 defaults 70 and 90); monthly is informational. A `rate-limited` meter is HOLD. On the dispatch tick, WARN holds
 ready cards with priority <= 0 and HOLD holds every ready card; running cards are never touched. Holds use the

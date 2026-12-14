@@ -266,8 +266,8 @@ def main():
                 os.environ.pop("HERMES_HOME", None)
             else:
                 os.environ["HERMES_HOME"] = previous_home
-        check("a profile roles.json without usage_governor names no adapter (crew ships none)",
-              not str(settings.get("adapter") or "").strip(),
+        check("a profile roles.json without usage_governor reads the provider's own limits through Hermes",
+              settings.get("adapter") == "hermes" and not str(settings.get("endpoint") or "").strip(),
               "adapter=%s endpoint=%s" % (settings.get("adapter"), settings.get("endpoint")))
     finally:
         shutil.rmtree(scratch_home, ignore_errors=True)
