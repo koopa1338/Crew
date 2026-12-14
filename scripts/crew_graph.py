@@ -1103,8 +1103,15 @@ def build_situation(db, card_id, card_row, root_ev, runs):
     if tstatus == "done" and card_row[4]:
         done_now.insert(0, short(card_row[4], 200))
 
+    waiting = crew_card.closeout_waiting(db, card_id) if tstatus == "blocked" else None
     if tstatus == "done":
         head = "finished"
+    elif waiting is not None:
+        # a plan's mechanical close-out: the kernel's block is the loop's hold, the owner owes nothing
+        head = "queued - waiting on child cards" if waiting else "queued - the coordinator runs the close-out proof"
+        why = reason = ("waiting on child card(s) %s; the coordinator closes it once they end" % ", ".join(waiting)
+                        if waiting else "every child card ended; the coordinator runs the close-out proof next")
+        reason_source, reason_actor = "coordinator", "the coordinator"
     elif tstatus in ("blocked", "triage"):
         head = "stopped - needs you"
     elif live is not None:

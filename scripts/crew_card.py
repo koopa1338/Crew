@@ -1817,7 +1817,7 @@ def apply_route(card_id, pick, pin=True):
         "by": current_profile(), "ts": time.time()})
 
 
-def repin_for_review(card_id):
+def repin_model_for_review(card_id):
     """Before a `Verify: independent` card goes to its verifier: the writer's model pin is not the verifier's.
 
     The dispatcher starts a review run with the card's `model_override`, so the writer's pick (made for code or
@@ -1850,6 +1850,96 @@ def repin_for_review(card_id):
             return {"action": "cleared"}
         return {"action": "error", "why": (r.stderr or r.stdout or "").strip()[-200:]}
     return {"action": "unchanged", "why": "no pin to clear and no router pick"}
+
+
+# ---- the skills a card's run force-loads, per lane
+# The kernel keeps ONE skills list per card (tasks.skills) and every run loads it: the dispatcher's review lane only
+# adds sdlc-review (hermes_cli/kanban_db_dispatch.py, gateway/session_kanban.py). A card opened with the writer's
+# crew-role-<role> would hand that skill to its verifier and never crew-verifier. So the list follows the lane: the
+# verifier's skill when the card goes to review (repin_for_review, called by the kanban_request_review guard and by
+# send_to_verifier), the writer's again once the verifier's session has started (its crew_verdict run) or the card is
+# handed back (hand_to_writer). A skill only counts at session start, so swapping it mid-run changes nothing for it.
+VERIFIER_SKILL = "crew-verifier"
+
+
+def card_skills_now(card_id, db=None):
+    """The skills the kernel stores for the card (tasks.skills), [] when none."""
+    rows = q_db(db or kanban_db(), "select skills from tasks where id = ?", (card_id,)) if (db or kanban_db()) else []
+    try:
+        data = json.loads((rows[0][0] if rows else None) or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(s) for s in data if s] if isinstance(data, list) else []
+
+
+def review_skills():
+    """What a verifier run force-loads: crew-verifier when it resolves for the verifier profile, else nothing (a
+    forced skill that resolves nowhere makes the run refuse to start)."""
+    home = profile_home_of(role_profile("verifier"))
+    return [VERIFIER_SKILL] if skill_in_home(home, VERIFIER_SKILL) or skill_available(VERIFIER_SKILL) else []
+
+
+def _skills_lane(card_id, db=None):
+    """The lane of the newest skills swap on the card ('review' or 'writer'), '' when it was never swapped."""
+    rows = q_db(db or kanban_db(), "select payload from task_events where task_id = ? and kind = 'crew_skills' "
+                                   "order by id desc limit 1", (card_id,))
+    try:
+        return str(json.loads(rows[0][0] or "{}").get("lane") or "") if rows else ""
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+def set_card_skills(card_id, skills, lane):
+    """Write the card's force-loaded skills. The kernel has no verb for it (create takes --skill once), so this is one
+    UPDATE in the kernel's own write transaction, plus a `crew_skills` event saying which lane it is for."""
+    before = card_skills_now(card_id)
+    kb, conn = kb_conn()
+    try:
+        with kb.write_txn(conn):
+            conn.execute("update tasks set skills = ? where id = ?", (json.dumps(list(skills)), card_id))
+    finally:
+        conn.close()
+    _append_card_event(card_id, "crew_skills", {"lane": lane, "skills": list(skills), "was": before,
+                                                "by": current_profile(), "ts": time.time()})
+    return list(skills)
+
+
+def skills_for_review(card_id):
+    """The verifier's skill list on a `Verify: independent` card about to go to review. The new list, or None when
+    nothing changed."""
+    row = card_row(card_id)
+    if not row or verify_mode(row[4]) != "independent":
+        return None
+    want = review_skills()
+    if card_skills_now(card_id) == want and _skills_lane(card_id) == "review":
+        return None
+    return set_card_skills(card_id, want, "review")
+
+
+def skills_for_writer(card_id):
+    """Undo a review swap: the writer's crew-role-<role> skill again. Only a card this code swapped is touched
+    (its newest `crew_skills` event is the review lane). The new list, or None."""
+    row = card_row(card_id)
+    if not row or _skills_lane(card_id) != "review":
+        return None
+    role = (field(row[4], "Role") or "").strip().lower()
+    role = role if role in writer_roles() else default_writer()
+    return set_card_skills(card_id, card_skills(role_profile(role), role), "writer")
+
+
+def repin_for_review(card_id):
+    """Everything a `Verify: independent` card needs before its verifier runs: the verifier's model pin
+    (repin_model_for_review) and the verifier's skill instead of the writer's (skills_for_review). Returns the pin
+    result with `skills` set to the new list when it changed."""
+    res = repin_model_for_review(card_id)
+    try:
+        swapped = skills_for_review(card_id)
+    except Exception as exc:  # noqa: BLE001 - a skill list that could not be swapped must not stop the review
+        res = dict(res, skills_error=str(exc)[:200])
+    else:
+        if swapped is not None:
+            res = dict(res, skills=swapped)
+    return res
 
 
 def session_env(get=None):
@@ -2699,6 +2789,13 @@ def run_verdict(card, by=None, timeout=300, no_hand_back=False, for_event=None):
         shown = run.out.rstrip()[:OUTPUT_KEEP]
         res["proof_rc"] = run.rc
         body = ["proof command: %s" % cmd, "rc=%d" % run.rc, "raw output:", shown or "(no output)"]
+    if by and by in {profile_prefix() + "verifier", role_profile("verifier")}:
+        # the verifier's session is running, so its skills are loaded: the card's list goes back to the writer's
+        # before a request-changes (here, or the verifier's own) can hand the card to a writer run
+        try:
+            skills_for_writer(card)
+        except Exception:  # noqa: BLE001 - never fail a verdict over the skill list
+            pass
     fails = rework_fails(card)
     res.update(verdict=rec["verdict"], fails=fails, output=shown)
     tail = []
@@ -2830,16 +2927,77 @@ def cmd_progress(args):
     return 0
 
 
+def closeout_stand_ins(card_id, db=None):
+    """The cards that carry this card's work on in a close-out check, [] when none: a review the coordinator answered
+    with a rework card (its applied `rework` decision: the rework and the new review card), or a done card whose audit
+    failed (its `audit` decision's follow-up card). Read from the card's crew_decision events, newest first."""
+    db = db or kanban_db()
+    if not db:
+        return []
+    for (payload,) in q_db(db, "select payload from task_events where task_id = ? and kind = 'crew_decision' "
+                               "order by id desc", (card_id,)):
+        try:
+            d = json.loads(payload or "{}")
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("decision") == "rework" and d.get("applied") and d.get("review_card"):
+            return [x for x in (d.get("rework_card"), d["review_card"]) if x]
+        if d.get("decision") == "audit":
+            if d.get("outcome") in ("fail", "blocked") and d.get("followup"):
+                return [d["followup"]]
+            if d.get("outcome") == "pass":
+                return []
+    return []
+
+
+def closeout_card_ok(card_id, lines, depth=0):
+    """One card of a close-out check, its line appended to `lines`: done with a PASS as its latest verdict (or a split
+    child with no proof of its own); a card whose work went on to stand-in cards (closeout_stand_ins) is done when it
+    is done and every stand-in passes this check in turn."""
+    row = card_row(card_id)
+    vs = all_verdicts(card_id)
+    last = vs[-1]["verdict"] if vs else "none"
+    status = row[2] if row else "missing"
+    stand = closeout_stand_ins(card_id) if status == "done" and depth < 8 else []
+    lines.append("%s status=%s latest_verdict=%s%s" % (card_id, status, last,
+                                                         (" carried on by %s" % ",".join(stand)) if stand else ""))
+    if stand:
+        return all([closeout_card_ok(s, lines, depth + 1) for s in stand])
+    unproven = last == "none" and row and not needs_pass(row[4])     # a split child: the close-out proof counts
+    return status == "done" and (last == "PASS" or bool(unproven))
+
+
+def closeout_waiting(db, card_id, status=None, body=None):
+    """A mechanical close-out the coordinator loop is waiting with (its newest crew_decision is `closeout_wait`, it is
+    blocked and not stopped by the owner): the ids of its parents that are still open ([] when they all just ended and
+    the loop has not run the proof yet). None for any other card: only then is its block the owner's business."""
+    if status is None or body is None:
+        rows = q_db(db, "select status, body from tasks where id = ?", (card_id,))
+        if not rows:
+            return None
+        status, body = rows[0]
+    if status != "blocked" or not mechanical_closeout(body):
+        return None
+    dec = q_db(db, "select payload from task_events where task_id = ? and kind = 'crew_decision' "
+                   "order by id desc limit 1", (card_id,))
+    try:
+        newest = json.loads(dec[0][0] or "{}").get("decision") if dec else ""
+    except (ValueError, AttributeError):
+        newest = ""
+    if newest != "closeout_wait" or parked_by_owner(db, card_id):
+        return None
+    return [r[0] for r in q_db(db, "select t.id, t.status from task_links l join tasks t on t.id = l.parent_id "
+                                   "where l.child_id = ? order by t.id", (card_id,))
+            if r[1] not in ("done", "archived")]
+
+
 def cmd_closeout(args):
-    ok = True
-    for cid in [c for c in args.cards.split(",") if c]:
-        row = card_row(cid)
-        vs = all_verdicts(cid)
-        last = vs[-1]["verdict"] if vs else "none"
-        status = row[2] if row else "missing"
-        print("%s status=%s latest_verdict=%s" % (cid, status, last))
-        unproven = last == "none" and row and not needs_pass(row[4])     # a split child: the close-out proof counts
-        ok = ok and status == "done" and (last == "PASS" or bool(unproven))
+    lines = []
+    ok = all([closeout_card_ok(cid, lines) for cid in args.cards.split(",") if cid])
+    for line in lines:
+        print(line)
     return 0 if ok else 1
 
 
@@ -3157,6 +3315,11 @@ def hand_to_writer(card_id):
     row = card_row(card_id)
     if not row or verify_mode(row[4]) != "independent":
         return out
+    try:
+        if skills_for_writer(card_id) is not None:      # a review swap left the verifier's skill on the card
+            out["skills"] = "writer"
+    except Exception:  # noqa: BLE001 - a skill list that could not be restored must not stop the hand-back
+        pass
     judges = {profile_prefix() + "verifier", role_profile("verifier")}
     role = (field(row[4], "Role") or "").strip().lower()
     writer = role_profile(role if role in writer_roles() else default_writer())
@@ -3440,8 +3603,9 @@ def resume_entries(board=None):
     kind: "parked" - /crew-stop held it (parked_by_owner, no usage mark) and nothing else holds it; "usage-held" -
     the usage governor holds it, listed under the governor's own reason; "needs-you" - an open
     coordinator or proof question (`ask`, checked before the park, so a question parked by /crew-stop stays the
-    owner's), a park on top of a block (resuming it would skip that block), or triage; "blocked" - blocked for
-    any other reason. Plain-bodied cards are never listed; a board that cannot be read is skipped."""
+    owner's), a park on top of a block (resuming it would skip that block), or triage; "waiting" - a plan's
+    mechanical close-out the coordinator waits with (crew_card.closeout_waiting): queued, never resumed by `all`;
+    "blocked" - blocked for any other reason. Plain-bodied cards are never listed; a board that cannot be read is skipped."""
     out = []
     slugs = [board] if board else live_boards()
     if kanban_pin():
@@ -3469,8 +3633,13 @@ def resume_entries(board=None):
             held_usage = parked_by_usage(db, cid)
             held_take = taken_by_owner(db, cid)
             parked = parked_by_owner(db, cid) and not held_usage
+            waiting = closeout_waiting(db, cid, status, body)
             if status == "triage":
                 entry.update(kind="needs-you", why="the coordinator could not unstick it: in triage")
+            elif waiting is not None:
+                # a plan's close-out the loop closes itself once its children end: queued, not the owner's
+                entry.update(kind="waiting", why="queued: the coordinator closes it once %s" % (
+                    ("child card(s) %s end" % ", ".join(waiting[:4])) if waiting else "it runs the close-out proof"))
             elif held_take and not wait["held"]:
                 entry.update(kind="taken", why="taken by you (/crew-take)",
                              command="/crew-resume %s" % cid)
@@ -3527,6 +3696,9 @@ def resume_text(target=None, board=None, dry_run=False):
         elif e["kind"] == "taken":
             lines.append("taken by you: %s  %s  %s  -> %s (resume all leaves it; /crew-resume %s hands it back)"
                          % (e["board"], e["id"], e["why"], "/crew-done %s" % e["id"], e["id"]))
+        elif e["kind"] == "waiting":
+            lines.append("waiting on its children (the coordinator closes it): %s  %s  %s"
+                         % (e["board"], e["id"], e["why"]))
         elif e["kind"] == "needs-you":
             lines.append("needs you: %s  %s  %s%s" % (e["board"], e["id"], e["why"],
                                                       (" - " + e["ask"]) if e["ask"] else ""))

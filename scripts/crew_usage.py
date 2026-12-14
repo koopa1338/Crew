@@ -166,38 +166,12 @@ def _reset_epoch(value):
     return parsed.timestamp()
 
 
-class GoUsageAdapter:
-    """Translate the OpenCode Go usage document into the monitor's provider-neutral meter shape."""
-
-    def fetch(self, endpoint, key, timeout, opener, user_agent=None):
-        request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + key,
-                                                            "Accept": "application/json",
-                                                            "User-Agent": user_agent or USER_AGENT})
-        with opener(request, timeout=timeout) as response:
-            payload = json.load(response)
-        return self.parse(payload)
-
-    def parse(self, payload):
-        usage = payload.get("usage") if isinstance(payload, dict) else None
-        if not isinstance(usage, dict):
-            raise ValueError("usage object missing")
-        out = {}
-        for name in WINDOWS + ("monthly",):
-            raw = usage.get(name)
-            if name == "monthly" and raw is None:
-                continue
-            if not isinstance(raw, dict) or raw.get("status") not in ("ok", "rate-limited"):
-                raise ValueError("meter invalid")
-            percent = raw.get("percent")
-            if isinstance(percent, bool) or not isinstance(percent, (int, float)):
-                raise ValueError("percent invalid")
-            reset = raw.get("resetsAt")
-            out[name] = {"status": raw["status"], "percent": float(percent), "resets_at": reset or "",
-                         "reset_epoch": _reset_epoch(reset)}
-        return out
-
-
-ADAPTERS = {"opencode-go": GoUsageAdapter()}
+# Usage adapters by name (settings `adapter`). An adapter has
+#   fetch(endpoint, key, timeout, opener, user_agent) -> {"rolling": meter, "weekly": meter[, "monthly": meter]}
+# where a meter is {"status": "ok"|"rate-limited", "percent": float, "resets_at": iso text or "", "reset_epoch":
+# _reset_epoch(resets_at)}. Any exception it raises fails open. Crew ships none: with no adapter for the configured
+# name the meter is unavailable and the governor holds nothing; a deployment or a test registers its own.
+ADAPTERS = {}
 
 
 def evaluate(meters, settings):

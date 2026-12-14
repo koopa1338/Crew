@@ -193,7 +193,7 @@ def board_data(include_all=False, older=False):
         else:
             active = None
         ended = completed or (my_runs[-1][5] if my_runs and my_runs[-1][5] else None)
-        tiles.append({
+        tile = {
             "id": tid, "title": (title or "").strip(), "status": status,
             "test": is_probe_card(title),
             "assignee": assignee or "", "role": role,
@@ -202,7 +202,13 @@ def board_data(include_all=False, older=False):
             "age_s": int(now - (created or now)),
             "settled_s": int(now - ended) if ended else None,
             "last_outcome": (my_runs[-1][7] or "") if my_runs else "",
-        })
+        }
+        waiting = CG.crew_card.closeout_waiting(db, tid, status, body or "") if status == "blocked" else None
+        if waiting is not None:
+            # a plan's close-out the coordinator closes itself (its block is the kernel's sticky hold, not a question):
+            # it is queued behind its children, not waiting on the owner - Queued lane, no bell row
+            tile.update(status="todo", kernel_status=status, waiting_on=waiting)
+        tiles.append(tile)
     # test cards (the proof suite's PROBE cards) are scaffolding: they never enter the counts or the
     # lanes, so the board's numbers describe the real work. ?all=1 still lists them.
     archived = [t for t in tiles if t["status"] == "archived"]
@@ -230,6 +236,9 @@ def board_data(include_all=False, older=False):
         for t in lane["tiles"]:
             body, lfe = facts.get(t["id"], ("", None))
             t["summary"] = tile_summary(db, t["id"], t["status"], lfe)
+            if t.get("waiting_on") is not None:
+                t["summary"] = ("waiting on child card(s) %s; the coordinator closes it" % ", ".join(t["waiting_on"])
+                                if t["waiting_on"] else "children done; the coordinator runs the close-out proof")
             t["verdict"] = tile_verdict(db, t["id"], body)
             budget = tile_budget(t["id"])
             if budget:

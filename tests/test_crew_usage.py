@@ -14,6 +14,7 @@ import tempfile
 import types
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -50,8 +51,40 @@ def meter(percent, reset=RESET, status="ok"):
             "reset_epoch": crew_usage._reset_epoch(reset)}
 
 
+class AcmeUsageAdapter:
+    """A neutral test adapter: reads {"usage": {"rolling"|"weekly"|"monthly": {status, percent, resetsAt}}} over the
+    monitor's opener. Crew ships no adapter (crew_usage.ADAPTERS is empty); the tests register this one as `acme`."""
+
+    def fetch(self, endpoint, key, timeout, opener, user_agent=None):
+        request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + key,
+                                                            "Accept": "application/json",
+                                                            "User-Agent": user_agent or crew_usage.USER_AGENT})
+        with opener(request, timeout=timeout) as response:
+            payload = json.load(response)
+        usage = payload.get("usage") if isinstance(payload, dict) else None
+        if not isinstance(usage, dict):
+            raise ValueError("usage object missing")
+        out = {}
+        for name in crew_usage.WINDOWS + ("monthly",):
+            raw = usage.get(name)
+            if name == "monthly" and raw is None:
+                continue
+            if not isinstance(raw, dict) or raw.get("status") not in ("ok", "rate-limited"):
+                raise ValueError("meter invalid")
+            percent = raw.get("percent")
+            if isinstance(percent, bool) or not isinstance(percent, (int, float)):
+                raise ValueError("percent invalid")
+            reset = raw.get("resetsAt")
+            out[name] = {"status": raw["status"], "percent": float(percent), "resets_at": reset or "",
+                         "reset_epoch": crew_usage._reset_epoch(reset)}
+        return out
+
+
 class SettingsCase(unittest.TestCase):
     def setUp(self):
+        adapters = mock.patch.dict(crew_usage.ADAPTERS, {"acme": AcmeUsageAdapter()})
+        adapters.start()
+        self.addCleanup(adapters.stop)
         self.cached = crew_usage._MONITOR
         crew_usage._MONITOR = None
         self.addCleanup(setattr, crew_usage, "_MONITOR", self.cached)
@@ -65,11 +98,11 @@ class SettingsCase(unittest.TestCase):
         crew_usage._MONITOR = None
 
 
-GO_POOLS = {"allowance_pool": {"opencode-go": {"_default": "go", "free": ["muse-ember-1.1-free",
-                                                                      "subq-savant-1.4-free"]}},
-            "usage_governor": {"adapter": "opencode-go", "provider": "opencode-go",
-                               "credential": "oc_go",
-                               "endpoint": "https://opencode.ai/inference/go/v1/usage",
+ACME_POOLS = {"allowance_pool": {"acme": {"_default": "paid", "free": ["acme-lite-free",
+                                                                      "acme-mini-free"]}},
+            "usage_governor": {"adapter": "acme", "provider": "acme",
+                               "credential": "acme_row",
+                               "endpoint": "https://usage.acme.invalid/v1/usage",
                                "cache_seconds": 60, "timeout_seconds": 5,
                                "rolling_warn": 70, "rolling_hold": 90,
                                "weekly_warn": 70, "weekly_hold": 90, "warn_priority": 0}}
@@ -80,7 +113,7 @@ class PoolGovernorTests(SettingsCase):
 
     def setUp(self):
         super().setUp()
-        for patcher in (mock.patch.object(crew_card, "roles_defaults", return_value=dict(GO_POOLS)),):
+        for patcher in (mock.patch.object(crew_card, "roles_defaults", return_value=dict(ACME_POOLS)),):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.home = tempfile.mkdtemp(prefix="crew-pool-home-", dir=_TMP)
@@ -101,38 +134,38 @@ class PoolGovernorTests(SettingsCase):
         return d
 
     def _profile(self, name, model):
-        return self._profile_text(name, "model: {default: %s, provider: opencode-go}\n" % model)
+        return self._profile_text(name, "model: {default: %s, provider: acme}\n" % model)
 
     def test_pool_parks_matrix(self):
         self.assertFalse(crew_usage.pool_parks("HOLD", "free"), "free pool runs on a spent allowance")
         self.assertFalse(crew_usage.pool_parks("WARN", "free"))
-        self.assertTrue(crew_usage.pool_parks("WARN", "go"))
-        self.assertTrue(crew_usage.pool_parks("HOLD", "go"))
+        self.assertTrue(crew_usage.pool_parks("WARN", "paid"))
+        self.assertTrue(crew_usage.pool_parks("HOLD", "paid"))
         self.assertFalse(crew_usage.pool_parks("WARN", None), "unknown pool: fail safe at HOLD only")
         self.assertTrue(crew_usage.pool_parks("HOLD", None))
-        self.assertFalse(crew_usage.pool_parks("OK", "go"))
+        self.assertFalse(crew_usage.pool_parks("OK", "paid"))
 
     def test_card_pool_resolves_pin_then_profile_default(self):
-        self._profile("free-prof", "muse-ember-1.1-free")
-        self._profile("paid-prof", "deepseek-v4.1-flash")
+        self._profile("free-prof", "acme-lite-free")
+        self._profile("paid-prof", "acme-pro-1")
         self.assertEqual("free", crew_card.card_pool("free-prof", "", ""))
-        self.assertEqual("go", crew_card.card_pool("paid-prof", "", ""))
-        self.assertEqual("free", crew_card.card_pool("paid-prof", "opencode-go", "subq-savant-1.4-free"),
+        self.assertEqual("paid", crew_card.card_pool("paid-prof", "", ""))
+        self.assertEqual("free", crew_card.card_pool("paid-prof", "acme", "acme-mini-free"),
                          "the card's own pin wins over the profile default")
-        self.assertEqual("go", crew_card.card_pool("free-prof", "opencode-go", "glm-5.3"))
+        self.assertEqual("paid", crew_card.card_pool("free-prof", "acme", "acme-max-2"))
         self.assertIsNone(crew_card.card_pool("free-prof", "gemini", "gemini-3.6-flash"))
         self.assertIsNone(crew_card.card_pool("no-such-profile", "", ""))
 
     def test_card_pool_resolves_a_prefixed_model_with_an_empty_provider(self):
-        self.assertEqual("go", crew_card.card_pool("", "", "opencode-go/deepseek-v4.1-flash"))
-        self.assertEqual("free", crew_card.card_pool("", "", "opencode-go/muse-ember-1.1-free"))
-        self.assertEqual("go", crew_card.card_pool("no-such-profile", "", "opencode-go/deepseek-v4.1-flash"))
+        self.assertEqual("paid", crew_card.card_pool("", "", "acme/acme-pro-1"))
+        self.assertEqual("free", crew_card.card_pool("", "", "acme/acme-lite-free"))
+        self.assertEqual("paid", crew_card.card_pool("no-such-profile", "", "acme/acme-pro-1"))
         self.assertIsNone(crew_card.card_pool("", "", "mystery/model-1"))
 
     def test_profile_model_reads_block_style_with_a_blank_line(self):
-        self._profile_text("block-prof", "model:\n  provider: opencode-go\n\n  default: deepseek-v4.1-flash\n")
-        self.assertEqual(("opencode-go", "deepseek-v4.1-flash"), crew_card.profile_model("block-prof"))
-        self.assertEqual("go", crew_card.card_pool("block-prof", "", ""))
+        self._profile_text("block-prof", "model:\n  provider: acme\n\n  default: acme-pro-1\n")
+        self.assertEqual(("acme", "acme-pro-1"), crew_card.profile_model("block-prof"))
+        self.assertEqual("paid", crew_card.card_pool("block-prof", "", ""))
 
 
 class LevelTests(SettingsCase):
@@ -200,15 +233,15 @@ def monitor(payload_value=None, opener=None, loader=None, monotonic=None, **sett
         return io.BytesIO(json.dumps(payload_value or payload()).encode())
 
     return crew_usage.UsageMonitor(
-        settings=dict({"adapter": "opencode-go", "provider": "opencode-go", "credential": "oc_go",
-                       "endpoint": "https://opencode.ai/inference/go/v1/usage", "cache_seconds": 0}, **settings),
+        settings=dict({"adapter": "acme", "provider": "acme", "credential": "acme_row",
+                       "endpoint": "https://usage.acme.invalid/v1/usage", "cache_seconds": 0}, **settings),
         credential_loader=loader or (lambda _provider, _credential: SECRET),
         opener=opener or default_opener,
         monotonic=monotonic), seen
 
 
 class MonitorTests(SettingsCase):
-    def test_go_adapter_reads_the_documented_shape(self):
+    def test_a_registered_adapter_reads_its_meter_shape(self):
         mon, seen = monitor(payload(62, 31, 12))
         snap = mon.snapshot()
         self.assertTrue(snap["active"])
@@ -219,6 +252,16 @@ class MonitorTests(SettingsCase):
         self.assertFalse(str(seen["user_agent"]).startswith("Python-urllib"))
         self.assertFalse(SECRET in json.dumps(snap))
         self.assertNotIn("Bearer", crew_usage.format_usage(snap))
+
+    def test_crew_ships_no_adapter_and_an_unknown_one_fails_open(self):
+        with mock.patch.dict(crew_usage.ADAPTERS, clear=True):
+            self.assertEqual({}, crew_usage.ADAPTERS)
+            mon, seen = monitor()
+            snap = mon.snapshot()
+        self.assertFalse(snap["active"])
+        self.assertEqual("OK", snap["level"])
+        self.assertIn("no adapter for acme", snap["note"])
+        self.assertEqual({}, seen, "no adapter: the meter endpoint is never called")
 
     def test_custom_user_agent_setting_is_used(self):
         mon, seen = monitor(payload(), user_agent="crew-usage/custom")
@@ -276,9 +319,9 @@ class MonitorTests(SettingsCase):
             calls.append(1)
             return io.BytesIO(json.dumps(payload(state["rolling"], reset=iso(NOW + 3600))).encode())
 
-        mon = crew_usage.UsageMonitor({"adapter": "opencode-go", "provider": "opencode-go",
-                                       "credential": "oc_go",
-                                       "endpoint": "https://opencode.ai/inference/go/v1/usage",
+        mon = crew_usage.UsageMonitor({"adapter": "acme", "provider": "acme",
+                                       "credential": "acme_row",
+                                       "endpoint": "https://usage.acme.invalid/v1/usage",
                                        "cache_seconds": 60}, lambda _p, _c: SECRET, opener,
                                       monotonic=lambda: clock[0])
         first = mon.snapshot()
@@ -308,9 +351,9 @@ class MonitorTests(SettingsCase):
                 return self.rows[0]
 
         for rows, wanted, expected in (
-                ((entry("oc_go", SECRET), entry("x", "other")), "oc_go", SECRET),
-                ((entry("generated", SECRET),), "oc_go", SECRET),
-                ((entry("a", "one"), entry("b", "two")), "oc_go", "")):
+                ((entry("acme_row", SECRET), entry("x", "other")), "acme_row", SECRET),
+                ((entry("generated", SECRET),), "acme_row", SECRET),
+                ((entry("a", "one"), entry("b", "two")), "acme_row", "")):
             fake = types.ModuleType("agent.credential_pool")
             fake.load_pool = lambda _provider, rows=rows: Pool(rows)
             with mock.patch.dict(sys.modules, {"agent.credential_pool": fake}):
@@ -320,7 +363,7 @@ class MonitorTests(SettingsCase):
 class GovernorTests(SettingsCase):
     def setUp(self):
         super().setUp()
-        for patcher in (mock.patch.object(crew_card, "roles_defaults", return_value=dict(GO_POOLS)),):
+        for patcher in (mock.patch.object(crew_card, "roles_defaults", return_value=dict(ACME_POOLS)),):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.dir = tempfile.mkdtemp(dir=_TMP)
@@ -371,9 +414,9 @@ class GovernorTests(SettingsCase):
             calls.append(1)
             return io.BytesIO(json.dumps(payload(state["rolling"], state["weekly"], reset=state["reset"])).encode())
 
-        mon = crew_usage.UsageMonitor({"adapter": "opencode-go", "provider": "opencode-go",
-                                       "credential": "oc_go",
-                                       "endpoint": "https://opencode.ai/inference/go/v1/usage",
+        mon = crew_usage.UsageMonitor({"adapter": "acme", "provider": "acme",
+                                       "credential": "acme_row",
+                                       "endpoint": "https://usage.acme.invalid/v1/usage",
                                        "cache_seconds": 0}, lambda _p, _c: SECRET, opener or live_opener)
         mon.calls = calls  # type: ignore[attr-defined]
         mon.state = state  # type: ignore[attr-defined]
@@ -393,7 +436,7 @@ class GovernorTests(SettingsCase):
         d = os.path.join(_TMP, "home", "profiles", name)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as fh:
-            fh.write("model: {default: %s, provider: opencode-go}\n" % model)
+            fh.write("model: {default: %s, provider: acme}\n" % model)
 
     def test_hold_parks_only_ready_cards_and_ok_releases_only_governor_cards(self):
         high = self.add(10)
@@ -433,8 +476,8 @@ class GovernorTests(SettingsCase):
         low = self.add(0)
         high = self.add(10)
         # WARN parks only a known paid pool: pin both cards paid so the priority rule is what decides.
-        self.pin(low, "deepseek-v4.1-flash", "opencode-go")
-        self.pin(high, "deepseek-v4.1-flash", "opencode-go")
+        self.pin(low, "acme-pro-1", "acme")
+        self.pin(high, "acme-pro-1", "acme")
         mon = self.meter_monitor(rolling=70)
         crew_usage.govern(monitor=mon, now=NOW)
         self.assertEqual("blocked", self.status(low))
@@ -464,16 +507,16 @@ class GovernorTests(SettingsCase):
 
     def test_hold_never_parks_a_free_pinned_card_but_parks_a_paid_one(self):
         free = self.add(0)
-        self.pin(free, "muse-ember-1.1-free", "opencode-go")
+        self.pin(free, "acme-lite-free", "acme")
         paid = self.add(0)
-        self.pin(paid, "deepseek-v4.1-flash", "opencode-go")
+        self.pin(paid, "acme-pro-1", "acme")
         crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
         self.assertEqual("ready", self.status(free), "a free-pool card runs on a spent allowance")
         self.assertEqual("blocked", self.status(paid))
 
     def test_pool_resolution_falls_back_to_the_assignee_profile_model(self):
-        self.profile_model("free-prof", "muse-ember-1.1-free")
-        self.profile_model("paid-prof", "deepseek-v4.1-flash")
+        self.profile_model("free-prof", "acme-lite-free")
+        self.profile_model("paid-prof", "acme-pro-1")
         free = K.add_card(self.conn, "ready", assignee="free-prof")
         paid = K.add_card(self.conn, "ready", assignee="paid-prof")
         crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
@@ -500,7 +543,7 @@ class GovernorTests(SettingsCase):
         by_profile = K.add_card(self.conn, "ready", assignee="anthropic-prof")
         crew_usage.govern(monitor=self.meter_monitor(rolling=99), now=NOW)
         self.assertEqual(("ready", "ready"), (self.status(pinned), self.status(by_profile)),
-                         "an opencode-go allowance says nothing about an anthropic card")
+                         "an acme allowance says nothing about an anthropic card")
 
     def test_off_switch_makes_no_meter_call_and_releases_only_governor_cards(self):
         card = self.add(0)
@@ -554,7 +597,7 @@ class GovernorTests(SettingsCase):
 
     def test_a_card_flipped_running_between_listing_and_parking_is_left_alone(self):
         card = self.add(0)
-        self.pin(card, "deepseek-v4.1-flash", "opencode-go")
+        self.pin(card, "acme-pro-1", "acme")
         before = self.events(card)
         real = crew_usage._ready_cards
 
@@ -579,7 +622,7 @@ class GovernorTests(SettingsCase):
 
     def test_resume_and_unstuck_never_release_a_governor_hold_while_the_meter_says_hold(self):
         card = self.add(0)
-        self.pin(card, "deepseek-v4.1-flash", "opencode-go")
+        self.pin(card, "acme-pro-1", "acme")
         hold = self.meter_monitor(rolling=95)
         crew_usage.govern(monitor=hold, now=NOW)
         self.assertEqual("blocked", self.status(card))
@@ -600,7 +643,7 @@ class GovernorTests(SettingsCase):
 
     def test_resume_entries_classify_a_governor_hold_on_its_own_board(self):
         card = self.add(0)
-        self.pin(card, "deepseek-v4.1-flash", "opencode-go")
+        self.pin(card, "acme-pro-1", "acme")
         crew_usage.govern(monitor=self.meter_monitor(rolling=95), now=NOW)
         self.assertEqual("blocked", self.status(card))
         slug = crew_card.DEFAULT_BOARD
