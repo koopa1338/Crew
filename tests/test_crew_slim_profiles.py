@@ -207,7 +207,6 @@ class SettingsTests(unittest.TestCase):
                 self.assertTrue(str(entries.get("model.default") or "").startswith("claude-"), role)
                 self.assertNotIn("model.base_url", entries, role)
                 self.assertEqual([], json.loads(entries.get("fallback_providers", "[]")), role)
-                self.assertNotIn("opencode", conf.read_text(encoding="utf-8").lower(), role)
 
     def test_the_toolset_list_round_trips_through_hermes_config(self):
         cfg, saved = FakeConfig(), CI.h

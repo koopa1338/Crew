@@ -72,7 +72,7 @@ Crew's own values (budgets, the proof safety mode) are in the `<crew-facts>` blo
 | Inputs | paths, URLs or short quoted text the owner gave (specs, docs, examples); optional | the owner (section 3b); leave the line out when there are none |
 | Constraints | what must not change, off-limit tools or data, deadline | you fill "none stated" unless the ask or a risk you see needs the owner |
 | Budget | tokens for the card | you fill the role's default from the `<crew-facts>` block |
-| Role | one of the writer roles listed in `<crew-facts>` (default crew: worker for code, config, infra, web; content for posts, reports, video, pages, social) | you fill |
+| Role | one of the writer roles listed in `<crew-facts>`; pick the one whose purpose fits the work | you fill |
 | Verify | `proof` or `independent` | you fill `proof` for a command-only proof that covers every clause of Done when, `independent` for a script proof (the plugin sets it anyway) |
 | Route | `auto`, `<model>/<provider>`, or `none` | you fill `auto` |
 

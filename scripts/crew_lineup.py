@@ -40,7 +40,7 @@ TEXTS = ("soul", "brief", "skill")
 TOP_KEYS = ("name", "description", "inherit", "core", "roles")
 ROLE_KEYS = ("name", "purpose", "description", "artifact", "proof", "task_class", "model", "provider", "base_url",
              "fallback_providers", "toolsets", "no_toolsets", "budget_tokens", "max_turns", "skills_extra", "inherit",
-             "soul", "soul_file", "brief", "brief_file", "skill", "skill_file")
+             "read_only", "soul", "soul_file", "brief", "brief_file", "skill", "skill_file")
 # The core roles a lineup may tune: only their model, fallback chain, turn cap and token budget. Their toolsets,
 # persona and guards stay the shipped ones, because the card contract relies on them.
 CORE_ROLES = ("coordinator", "verifier")
@@ -87,16 +87,17 @@ def _is_package(d):
 
 def package_dir():
     """The crew package checkout holding roles/, templates/ and crew-home/lineups/. A profile's plugin copy
-    ($HERMES_HOME/plugins/crew) has none of them, so: config `crew.source_dir` (the installer records it in every
-    crew profile, then the owner's), else the folder above scripts/ when it is a package, else crew_card's
+    ($HERMES_HOME/plugins/crew) has none of them, so: the folder above scripts/ when it is a package (the checkout
+    being installed wins), else config `crew.source_dir` (the installer records it in every crew profile), else crew_card's
     package_dir(). Raises LineupError when none is."""
+    if _is_package(HERE_PKG):
+        return os.path.abspath(HERE_PKG)
     cc = _crew_card()
     cands = [cc.config_value("source_dir")]
     try:
         cands.append(cc.config_value("source_dir", home=cc.owner_home()))
     except Exception:
         pass
-    cands += [HERE_PKG]
     try:
         cands.append(cc.package_dir())
     except Exception:
@@ -533,6 +534,11 @@ def _validate(data, default_name, files_root, sources=None):
             errs.append("%s: task_class must be one of %s" % (label, "|".join(TASK_CLASSES)))
             tc = "code"
         n["task_class"] = tc
+        ro = r.get("read_only")
+        if ro is not None and not isinstance(ro, bool):
+            errs.append("%s: read_only must be true or false" % label)
+            ro = None
+        n["read_only"] = (tc == "review") if ro is None else ro
         _model_fields(r, label, errs, n)
         for k in ("toolsets", "no_toolsets"):
             v = r.get(k, [])
@@ -754,7 +760,7 @@ def _core_settings(core_role):
 
 
 def _skill_md(role):
-    rules = _fill(_template("writer-rules.md"), role["name"], role["purpose"]).strip()
+    rules = _fill(_template("reader-rules.md" if role.get("read_only") else "writer-rules.md"), role["name"], role["purpose"]).strip()
     desc = "Crew %s pass: %s" % (role["name"], role["purpose"])
     head = "---\nname: crew-role-%s\ndescription: %s\n" % (role["name"], json.dumps(desc, ensure_ascii=False))
     v = _version()

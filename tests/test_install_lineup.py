@@ -335,3 +335,22 @@ class UninstallLineupTests(_InstallBox):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InstallOrderTests(_InstallBox):
+    def test_the_package_being_installed_wins_over_a_stale_source_dir(self):
+        import crew_lineup
+        stale = os.path.join(self.tmp, "stale-pkg")
+        os.makedirs(os.path.join(stale, "roles"))
+        shutil.copytree(REPO / "templates", os.path.join(stale, "templates"))
+        roles = json.loads((REPO / "roles" / "roles.json").read_text(encoding="utf-8"))
+        roles["stale_marker"] = "old copy"
+        Path(stale, "roles", "roles.json").write_text(json.dumps(roles), encoding="utf-8")
+        Path(self.base, "config.yaml").write_text("crew:\n  source_dir: %s\n" % stale, encoding="utf-8")
+        self.assertEqual(os.path.abspath(str(REPO)), crew_lineup.package_dir())
+        rc, out = self.run_installer("--lineup", "duo")
+        self.assertEqual(0, rc, out)
+        built = Path(self.home("crew-auditor"), "roles", "crew", "roles.json").read_text(encoding="utf-8")
+        self.assertNotIn("stale_marker", built)
+        rc, out = self.run_installer("--check")
+        self.assertEqual(0, rc, out)

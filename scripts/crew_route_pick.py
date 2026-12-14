@@ -140,7 +140,7 @@ def pick(text, target_profile=None):
                         "%s/%s" % (j.get("confidence"), j.get("latency_s"), j.get("label"),
                                    paid_prov, paid_model))
     # Paid is a fact of the row: the profile's own model (data) or a router host whose POOL row says
-    # paid=True (deepseek) - the card's route event must say so either way.
+    # paid=True (a paid model) - the card's route event must say so either way.
     paid_rows = paid_providers()
     paid = prov in paid_rows or bool((wr.POOL.get(prov) or {}).get("paid"))
     if prov in paid_rows:

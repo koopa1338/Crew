@@ -161,9 +161,23 @@ class CreateGuardTests(IntakeCase):
                                         args={"title": "buy milk", "assignee": "helper", "body": "milk"})
         self.assertIsNone(res)
 
-    def test_a_coordinator_or_worker_process_may_create_children(self):
+    def test_a_coordinator_process_may_create_children(self):
         os.environ["HERMES_KANBAN_TASK"] = "t_parent"
-        self.assertIsNone(self.guard())
+        self.plug._ROLE = "coordinator"
+        self.assertIsNone(self.guard(body="just do it"))
+
+    def test_a_non_crew_profile_in_a_kanban_task_is_unchanged(self):
+        os.environ["HERMES_KANBAN_TASK"] = "t_parent"
+        self.plug._ROLE = ""
+        self.assertIsNone(self.guard(body="just do it"))
+
+    def test_a_worker_process_may_not_open_an_uncontracted_card(self):
+        os.environ["HERMES_KANBAN_TASK"] = "t_parent"
+        self.plug._ROLE = "worker"
+        res = self.guard(body="also fix the other thing")
+        self.assertEqual("block", res["action"])
+        self.assertIn("a worker does not open cards", res["message"])
+        self.assertIsNone(self.guard())      # a full contract is let through
 
     def test_a_guard_error_blocks_instead_of_letting_the_call_through(self):
         self.open_intake()

@@ -80,6 +80,8 @@ Role keys (any other key is an error naming the role and the key):
     artifact      what the role delivers (default: the worker's)
     proof         what proves it (default: the worker's)
     task_class    code | write | review (default code)
+    read_only     true | false: a read-only role gets the reader rules (no edits, findings ranked, block on
+                  BLOCKER or MAJOR) instead of the writer rules (default: true for task_class review)
     model         the role's model (model.default); also provider, base_url
     fallback_providers  [{"provider": ..., "model": ...}] the role falls back to. Omitted: the worker
                   template's chain, restricted to the role's provider when the role names one (a role on

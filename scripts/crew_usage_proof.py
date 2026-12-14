@@ -45,6 +45,27 @@ def check(name, ok, detail=""):
         FAILS.append(name)
 
 
+class AcmeUsageAdapter:
+    """A neutral fake meter reader: {"usage": {"rolling"|"weekly"|"monthly": {status, percent, resetsAt}}}. Crew ships
+    no adapter, so the proof registers this one as `acme`."""
+
+    def fetch(self, endpoint, key, timeout, opener, user_agent=None):
+        import urllib.request
+        request = urllib.request.Request(endpoint, headers={"Authorization": "Bearer " + key,
+                                                            "Accept": "application/json",
+                                                            "User-Agent": user_agent or crew_usage.USER_AGENT})
+        with opener(request, timeout=timeout) as response:
+            usage = json.load(response)["usage"]
+        out = {}
+        for name in crew_usage.WINDOWS + ("monthly",):
+            raw = usage.get(name)
+            if raw is None:
+                continue
+            out[name] = {"status": raw["status"], "percent": float(raw["percent"]), "resets_at": raw["resetsAt"],
+                         "reset_epoch": crew_usage._reset_epoch(raw["resetsAt"])}
+        return out
+
+
 class MeterHandler(BaseHTTPRequestHandler):
     state = {"rolling": 30, "weekly": 20, "monthly": 5, "auth": False, "user_agent": "", "calls": 0, "rejected": 0}
 
@@ -91,7 +112,7 @@ def seed(conn, card_id, status, priority):
     conn.execute("insert into tasks (id, title, body, status, assignee, priority, created_at, created_by, "
                  "model_override, provider_override) values (?,?,?,?,?,?,?,?,?,?)",
                  (card_id, "PROBE usage governor", BODY, status, crew_card.FIXTURE_ASSIGNEE, priority,
-                  int(time.time()), "crew-usage-proof", "deepseek-v4.1-flash", "opencode-go"))
+                  int(time.time()), "crew-usage-proof", "acme-paid-1", "acme"))
     conn.commit()
 
 
@@ -114,6 +135,7 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), MeterHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    crew_usage.ADAPTERS["acme"] = AcmeUsageAdapter()
     scratch = tempfile.mkdtemp(prefix="crew-usage-proof-")
     db = os.path.join(scratch, "kanban.db")
     old_env = {key: os.environ.get(key) for key in ("HERMES_KANBAN_DB", "KANBAN_DB", "HERMES_HOME")}
@@ -130,8 +152,8 @@ def main():
             seed(conn, cards["low"], "ready", 0)
             seed(conn, cards["running"], "running", 0)
             seed(conn, cards["question"], "blocked", 0)
-            settings = {"endpoint": "http://127.0.0.1:%d/usage" % server.server_address[1],
-                        "provider": "opencode-go", "credential": "proof-row", "cache_seconds": 0,
+            settings = {"adapter": "acme", "endpoint": "http://127.0.0.1:%d/usage" % server.server_address[1],
+                        "provider": "acme", "credential": "proof-row", "cache_seconds": 0,
                         "timeout_seconds": 5}
             monitor = crew_usage.UsageMonitor(settings, lambda _p, _c: FAKE_KEY)
             conn.close()
@@ -240,9 +262,8 @@ def main():
                 os.environ.pop("HERMES_HOME", None)
             else:
                 os.environ["HERMES_HOME"] = previous_home
-        check("a profile roles.json without usage_governor still reads the shipped adapter",
-              bool(str(settings.get("adapter") or "").strip())
-              and bool(str(settings.get("endpoint") or "").strip()),
+        check("a profile roles.json without usage_governor names no adapter (crew ships none)",
+              not str(settings.get("adapter") or "").strip(),
               "adapter=%s endpoint=%s" % (settings.get("adapter"), settings.get("endpoint")))
     finally:
         shutil.rmtree(scratch_home, ignore_errors=True)

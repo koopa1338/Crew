@@ -340,7 +340,7 @@ class ShippedLineups(LineupCase):
                         self.assertTrue(str(r.get(key) or "").strip(), "%s/%s ships its own %s" % (f.stem, r["name"], key))
                     skill = Path(out, "skills", "crew-role-%s" % r["name"], "SKILL.md").read_text(encoding="utf-8")
                     self.assertIn(r["skill"].splitlines()[0], skill)
-                    self.assertIn(".crew/", skill)    # crew's writer rules are always there
+                    self.assertTrue(".crew/" in skill or "Read-only rules" in skill)    # the writer or reader rules are always there
 
     def test_shipped_lineups_are_listed_by_name(self):
         names = {e["name"]: e for e in crew_lineup.list_lineups()}
@@ -617,3 +617,29 @@ class Fetch(LineupCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadOnlyRole(LineupCase):
+    def ro(self, **kw):
+        lu = crew_lineup.load(self.lineup([role(**kw)]))
+        return [r for r in lu["roles"] if r["name"] == "auditor"][0]
+
+    def test_review_is_read_only_by_default_and_overridable(self):
+        self.assertTrue(self.ro(task_class="review")["read_only"])
+        self.assertFalse(self.ro(task_class="code")["read_only"])
+        self.assertFalse(self.ro(task_class="review", read_only=False)["read_only"])
+        self.assertTrue(self.ro(task_class="code", read_only=True)["read_only"])
+
+    def test_read_only_must_be_a_bool(self):
+        self.assertIn("read_only must be true or false", self.errors([role(read_only="yes")]))
+
+    def test_skill_gets_reader_rules_only_for_read_only_roles(self):
+        reader = crew_lineup._template("reader-rules.md").splitlines()[0]
+        writer = crew_lineup._template("writer-rules.md").splitlines()[0]
+        self.assertLess(len(crew_lineup._template("reader-rules.md")), 500)
+        r = dict(self.ro(task_class="review"), skill_text="")
+        self.assertIn(reader, crew_lineup._skill_md(r))
+        self.assertNotIn(writer, crew_lineup._skill_md(r))
+        w = dict(self.ro(task_class="code"), skill_text="")
+        self.assertIn(writer, crew_lineup._skill_md(w))
+        self.assertNotIn(reader, crew_lineup._skill_md(w))

@@ -1328,6 +1328,27 @@ def _intake_board(tool):
     return None
 
 
+def _worker_create_refusal(args):
+    """Inside a kanban task process: the coordinator (and a profile that is not a crew role) may create children as
+    before; any other crew role may only create a card whose body is a full crew contract (the check intake uses)."""
+    role = _crew_role()
+    if not role or role == "coordinator" or role not in _crew_roles_now()[1]:
+        return None
+    tool = _card_tool()
+    args = args if isinstance(args, dict) else {}
+    if tool is not None:
+        try:
+            c = tool.parse_contract(str(args.get("body") or ""))
+            c["title"] = str(args.get("title") or "").strip()
+            c["coordinator"] = tool.coordinator_id(_session_get("HERMES_SESSION_ID"))
+            tool.prepare_contract(c)
+            return None
+        except Exception:  # noqa: BLE001 - anything short of a full contract is refused
+            pass
+    return _create_refusal("crew: a worker does not open cards. Report extra work in your completion summary, "
+                           "or block the card with a question.")
+
+
 def _create_guard(args, session_id, turn_id):
     """pre_tool_call for the intake's `kanban_create`: the same gate as `crew_card.py open`, plus the
     contract check on the body the model wrote, and the canonical card the tool then creates.
@@ -1337,7 +1358,7 @@ def _create_guard(args, session_id, turn_id):
     model pin) or None when the call is not a crew card. A coordinator or worker process (HERMES_KANBAN_TASK
     set) may create children: the plan tool validates those."""
     if os.environ.get("HERMES_KANBAN_TASK"):
-        return None
+        return _worker_create_refusal(args)
     tool = _card_tool()
     args = args if isinstance(args, dict) else {}
     if tool is None:

@@ -68,7 +68,7 @@ def seed(card=CARD):
                      "created_by, model_override, provider_override) values (?,?,?,?,?,0,?,?,?,?)",
                      (card, "PROBE quota wall", "Goal: keep the package work moving\n", "ready",
                       crew_card.FIXTURE_ASSIGNEE, now, crew_card.PROBE_OWNER,
-                      "deepseek-v4.1-flash", "opencode-go"))
+                      "acme-paid-1", "acme"))
         conn.commit()
     finally:
         conn.close()
@@ -96,7 +96,7 @@ def state(card):
         conn.close()
 
 
-def hook_call(card, status_code=429, error="rate limit exceeded", model="deepseek-v4.1-flash"):
+def hook_call(card, status_code=429, error="rate limit exceeded", model="acme-paid-1"):
     code = (
         "import importlib.util, json\n"
         "spec = importlib.util.spec_from_file_location('crew_plugin', %r)\n"
@@ -124,7 +124,7 @@ def main():
           not profile_exists(crew_card.FIXTURE_ASSIGNEE), crew_card.FIXTURE_ASSIGNEE)
 
     # 1+2. a wall with a live alternative: recorded, and the card re-pinned
-    res = crew_card.reroute_after_wall(CARD, model="deepseek-v4.1-flash", provider="opencode-go",
+    res = crew_card.reroute_after_wall(CARD, model="acme-paid-1", provider="acme",
                                       force_pick={"provider": "ai-gateway",
                                                   "model": "openai/gpt-oss-120b",
                                                   "why": "forced alternative for the proof"})
@@ -132,12 +132,12 @@ def main():
     walls = [e for e in ev if e[0] == "quota_wall"]
     reroutes = [e for e in ev if e[0] == "reroute"]
     check("the wall is recorded on the card with its model",
-          bool(walls) and "deepseek-v4.1-flash" in (walls[0][1] or ""), (walls[0][1] or "")[:70] if walls else "no event")
+          bool(walls) and "acme-paid-1" in (walls[0][1] or ""), (walls[0][1] or "")[:70] if walls else "no event")
     check("an alternative pick re-pins the card",
           res.get("action") == "rerouted" and row[0] == "openai/gpt-oss-120b" and row[1] == "ai-gateway",
           "action=%s pin=%s/%s" % (res.get("action"), row[1], row[0]))
     check("the card records what it moved from and to",
-          bool(reroutes) and "deepseek-v4.1-flash" in (reroutes[0][1] or "")
+          bool(reroutes) and "acme-paid-1" in (reroutes[0][1] or "")
           and "openai/gpt-oss-120b" in (reroutes[0][1] or ""), (reroutes[0][1] or "")[:70] if reroutes else "")
 
     # 3. a completed run clears the counter
@@ -153,12 +153,12 @@ def main():
 
     # 4. no alternative + a repeated wall -> stopped, not spinning
     seed()
-    r1 = crew_card.reroute_after_wall(CARD, model="deepseek-v4.1-flash", provider="opencode-go",
-                                      force_pick={"provider": "opencode-go",
-                                                  "model": "deepseek-v4.1-flash", "why": "same model"})
-    r2 = crew_card.reroute_after_wall(CARD, model="deepseek-v4.1-flash", provider="opencode-go",
-                                      force_pick={"provider": "opencode-go",
-                                                  "model": "deepseek-v4.1-flash", "why": "same model"})
+    r1 = crew_card.reroute_after_wall(CARD, model="acme-paid-1", provider="acme",
+                                      force_pick={"provider": "acme",
+                                                  "model": "acme-paid-1", "why": "same model"})
+    r2 = crew_card.reroute_after_wall(CARD, model="acme-paid-1", provider="acme",
+                                      force_pick={"provider": "acme",
+                                                  "model": "acme-paid-1", "why": "same model"})
     row, ev = state(CARD)
     check("the first wall without an alternative is counted", r1.get("action") == "counted",
           "action=%s" % r1.get("action"))
@@ -167,7 +167,7 @@ def main():
           "action=%s status=%s kind=%s" % (r2.get("action"), row[2], row[3]))
     check("the block reason names the wall and the model",
           ("quota wall" in (r2.get("why") or "") or "usage wall" in (r2.get("why") or ""))
-          and "deepseek-v4.1-flash" in (r2.get("why") or ""),
+          and "acme-paid-1" in (r2.get("why") or ""),
           (r2.get("why") or "")[:70])
 
     # 5. the real hook path
@@ -176,10 +176,10 @@ def main():
     row2, ev2 = state(HOOK_CARD)
     if crew_card.router_path() or crew_card.router_plugin_path():
         check("the worker hook re-pins the card on a 429",
-              bool((out or {}).get("context")) and row2[1] != "opencode-go",
+              bool((out or {}).get("context")) and row2[1] != "acme",
               "pin=%s/%s ctx=%s" % (row2[1], row2[0], bool((out or {}).get("context"))))
     else:       # no router, so no live alternative: the wall is counted and nothing is invented
-        check("with no router on the box the worker hook invents no new pin on a 429", row2[1] in (None, "", "opencode-go"),
+        check("with no router on the box the worker hook invents no new pin on a 429", row2[1] in (None, "", "acme"),
               "pin=%s/%s" % (row2[1], row2[0]))
     before = len(ev2)
     hook_call(HOOK_CARD, status_code=500, error="internal server error")
