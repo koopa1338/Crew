@@ -543,6 +543,126 @@ class MechanicalCloseoutTests(unittest.TestCase):
         self.assertTrue(got["pending"])
 
 
+class MechanicalDecisionTests(unittest.TestCase):
+    """The stops the loop answers itself: a first gate FAIL is retried, review findings become a rework round."""
+
+    CODER = "Role: coder\nCoordinator: proof/x\nBudget: 200000 tokens\nGOAL: g\nDone when: d\nproof command: make test\n"
+    REVIEW = "Role: reviewer\nCoordinator: proof/x\nBudget: 90000 tokens\nGOAL: review\nDone when: no BLOCKER\n" \
+             "proof command: make test\n"
+
+    def setUp(self):
+        build_db()
+        self.ctx = cc.Ctx(_DB, None, dry=False, decider=lambda ctx, path: self.fail("the model was asked"),
+                          say=lambda *_: None)
+        self.verdicts = []
+        classes = {"coder": "code", "reviewer": "review"}
+        for p in (mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": _DB}),
+                  mock.patch.object(cc.crew_card, "writer_roles", lambda: ["coder", "reviewer"]),
+                  mock.patch.object(cc.crew_card, "role_task_class", lambda r: classes.get(r, "")),
+                  mock.patch.object(cc.crew_card, "close_proof_command", lambda cid: "make test"),
+                  mock.patch.object(cc.crew_card, "verdict_lines", lambda cid, *a, **k: list(self.verdicts)),
+                  mock.patch.object(cc.crew_card, "verifier_block", lambda cid: None),
+                  mock.patch.object(cc.crew_card, "ledger_spent", lambda cid: (1000, 200000))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fail_line(self, cmd="make test"):
+        self.verdicts.append({"verdict": "FAIL", "rc": 2, "command": cmd, "output_tail": "test foo FAILED"})
+
+    def test_a_first_gate_fail_is_retried_without_the_model(self):
+        add_card("t_c", body=self.CODER)
+        ev = add_event("t_c", "blocked", {"kind": "needs_input", "reason": "gate red"})
+        self.fail_line()
+        trig = {"id": ev, "kind": "blocked"}
+        dec = cc.mechanical_decision(self.ctx, cc.get_card(self.ctx, "t_c"), [], trig)
+        self.assertEqual("retry", dec["decision"])
+        self.assertTrue(dec["mechanical_retry"])
+        self.assertIn("test foo FAILED", dec["fix"])
+        self.assertIsNone(cc.mechanical_decision(self.ctx, cc.get_card(self.ctx, "t_c"), [dec], trig),
+                          "the second gate failure goes to the model")
+        self.assertIsNotNone(cc.mechanical_decision(
+            self.ctx, cc.get_card(self.ctx, "t_c"), [dec, {"decision": "ask_owner"}], trig),
+            "an owner answer resets the mechanical retry")
+
+    def test_no_mechanical_retry_without_a_fresh_own_proof_fail_or_with_the_budget_spent(self):
+        add_card("t_c", body=self.CODER)
+        ev = add_event("t_c", "blocked", {"kind": "needs_input", "reason": "gate red"})
+        card, trig = cc.get_card(self.ctx, "t_c"), {"id": ev, "kind": "blocked"}
+        self.assertIsNone(cc.gate_retry(self.ctx, card, [], trig), "no verdict line")
+        self.fail_line(cmd="something else")
+        self.assertIsNone(cc.gate_retry(self.ctx, card, [], trig), "a FAIL of another command")
+        self.verdicts[:] = []
+        self.fail_line()
+        with mock.patch.object(cc.crew_card, "ledger_spent", lambda cid: (200000, 200000)):
+            self.assertIsNone(cc.gate_retry(self.ctx, card, [], trig), "budget spent")
+        self.verdicts.append({"verdict": "PASS", "rc": 0, "command": "make test"})
+        self.assertIsNone(cc.gate_retry(self.ctx, card, [], trig), "the newest line passes")
+
+    def test_review_findings_become_a_rework_round_then_the_owner_after_the_cap(self):
+        add_card("t_i", status="done", body=self.CODER, block_kind=None)
+        add_card("t_r", body=self.REVIEW)
+        sql("insert into task_links values ('t_i', 't_r')")
+        ev = add_event("t_r", "blocked", {"kind": "needs_input", "reason": "MAJOR src/a.rs:3 unwrap on input"})
+        card = cc.get_card(self.ctx, "t_r")
+        dec = cc.mechanical_decision(self.ctx, card, [], {"id": ev, "kind": "blocked"})
+        self.assertEqual(("rework", 1), (dec["decision"], dec["round"]))
+        made, closed = [], []
+
+        def open_card(c, parents=(), **kw):
+            made.append((c, list(parents)))
+            return {"id": "t_new%d" % len(made)}
+
+        with mock.patch.object(cc.crew_card, "open_card", open_card), \
+                mock.patch.object(cc.crew_card, "proof_snapshot_mode", lambda cid: ""), \
+                mock.patch.object(cc, "apply_close", lambda ctx, c, why: (closed.append(c["id"]) or True, "done")):
+            ok, result = cc.apply_decision(self.ctx, card, [], dec)
+        self.assertTrue(ok, result)
+        self.assertEqual(["t_r"], closed)
+        (rework, rparents), (review, vparents) = made
+        self.assertEqual((["t_r"], ["t_new1"]), (rparents, vparents))
+        self.assertEqual(("coder", "rework t_i: review findings"), (rework["role"], rework["title"]))
+        self.assertIn("MAJOR src/a.rs:3", rework["inputs"])
+        self.assertEqual("make test", rework["proof_cmd"])
+        self.assertEqual("reviewer", review["role"])
+        self.assertIn("Review round 1 of t_i", review["constraints"])
+        self.assertEqual(("t_new1", "t_new2"), (dec["rework_card"], dec["review_card"]))
+        capped = dict(card, body=self.REVIEW.replace("Budget: 90000 tokens\n", "Budget: 90000 tokens\nConstraints: Review round 2 of t_a1\n"))
+        self.assertEqual("ask_owner", cc.review_rework(self.ctx, capped, [], {"id": ev, "kind": "blocked"})["decision"])
+
+    def test_a_review_block_without_blocker_or_major_is_the_models(self):
+        add_card("t_r", body=self.REVIEW)
+        ev = add_event("t_r", "blocked", {"kind": "needs_input", "reason": "MINOR naming only; which repo?"})
+        self.assertIsNone(cc.review_rework(self.ctx, cc.get_card(self.ctx, "t_r"), [], {"id": ev, "kind": "blocked"}))
+
+    def test_a_closeout_waits_for_stand_ins_and_an_ancestor_completion_triggers_it(self):
+        body = MechanicalCloseoutTests.BODY
+        add_card("t_r", status="done", body=self.REVIEW, block_kind=None)
+        add_card("t_w", status="done", body=self.CODER, block_kind=None)
+        add_card("t_v", status="ready", body=self.REVIEW, block_kind=None)
+        add_card("t_x", status="blocked", body=body, block_kind=None)
+        sql("insert into task_links values ('t_r', 't_x'), ('t_r', 't_w'), ('t_w', 't_v')")
+        add_event("t_r", "crew_decision", {"decision": "rework", "applied": True, "rework_card": "t_w",
+                                          "review_card": "t_v", "round": 1})
+        self.assertEqual((["t_v"], []), cc.closeout_open_work(self.ctx, "t_x"))
+        sql("update tasks set status = 'done' where id = 't_v'")
+        self.assertEqual(([], []), cc.closeout_open_work(self.ctx, "t_x"))
+        ev = add_event("t_v", "completed")
+        seen = []
+        with mock.patch.object(cc, "mechanical_close", lambda ctx, row, e: seen.append(row["id"]) or {"action": "close"}):
+            got = cc.closeouts_after(self.ctx, "t_v", {"id": ev, "kind": "completed"})
+        self.assertEqual(["t_x"], seen)
+        self.assertEqual([("t_x", {"action": "close"})], got)
+
+    def test_a_superseded_review_card_is_not_audited(self):
+        add_card("t_r", status="done", body=self.REVIEW, block_kind=None)
+        add_event("t_r", "crew_decision", {"decision": "rework", "applied": True, "review_card": "t_v"})
+        ev = add_event("t_r", "completed")
+        with mock.patch.object(cc.crew_card, "needs_pass", lambda b: True), \
+                mock.patch.object(cc, "run_verdict", side_effect=AssertionError("audited")):
+            got = cc.audit_completion(self.ctx, cc.get_card(self.ctx, "t_r"), {"id": ev, "kind": "completed"})
+        self.assertIn("superseded", got["detail"])
+
+
 class AuditProofTests(unittest.TestCase):
     """The coordinator re-runs the proof of every completed writer card, once per `completed` event: a FAIL
     comments on the done card and opens one follow-up card under it; the chain is capped and then asks the owner."""

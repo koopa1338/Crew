@@ -796,6 +796,8 @@ def apply_decision(ctx, card, decisions, dec):
         return apply_ask_owner(ctx, card, dec["question"], dec["detail"])
     if kind == "split":
         return apply_split(ctx, card, dec)
+    if kind == "rework":
+        return apply_rework(ctx, card, dec)
     if kind == "ask_owner":
         return apply_ask_owner(ctx, card, str(dec["question"]), str(dec.get("detail") or ""))
     if kind == "close":
@@ -912,6 +914,147 @@ def audit_proof(ctx, card, event):
         return {"action": "audit fail: no follow-up", "detail": why[:160]}
 
 
+# ------------------------------------------------------------------------------------ mechanical decisions
+# Two stops the loop answers without the model, as ordinary decisions recorded for their event:
+# - a writer card whose own proof just FAILED gets one retry; the hand-off carries the failing output end, which is
+#   what the model's retry would have said. A second gate failure goes to the model.
+# - a review-class card blocked on BLOCKER/MAJOR findings becomes a rework card for the implementation role plus a
+#   fresh review card after it; the blocked review card is completed as superseded (closeout_stand_ins follows it).
+
+FINDING_RX = re.compile(r"\b(BLOCKER|MAJOR)\b")
+REVIEW_ROUND_RX = re.compile(r"Review round (\d+) of (t_[0-9a-f]+)")
+MAX_REWORK_ROUNDS = 2
+FINDINGS_CAP = 3000
+
+
+def block_reason(ctx, card_id):
+    """(kind, reason) of the card's newest `blocked` event, ('', '') when none."""
+    rows = card_events(ctx, card_id, ("blocked",))
+    p = payload_of(rows[-1]) if rows else {}
+    return str(p.get("kind") or ""), str(p.get("reason") or "")
+
+
+def budget_spent(card_id):
+    used, budget = crew_card.ledger_spent(card_id)
+    return bool(budget) and used >= budget
+
+
+def gate_retry(ctx, card, decisions, trigger):
+    """The loop's own first retry of a writer card whose newest verdict line is a FAIL of its own proof, or None."""
+    body = card.get("body") or ""
+    role = (crew_card.field(body, "Role") or "").strip().lower()
+    if card["status"] != "blocked" or role not in crew_card.writer_roles() or is_review_role(role):
+        return None
+    if trigger.get("kind") not in STOP_EVENT_KINDS or crew_card.verifier_block(card["id"]):
+        return None
+    kind, reason = block_reason(ctx, card["id"])
+    if "budget exhausted" in reason.lower() or budget_spent(card["id"]):
+        return None
+    since_owner = []
+    for d in decisions:
+        since_owner = [] if d.get("decision") == "ask_owner" else since_owner + [d]
+    if any(d.get("mechanical_retry") for d in since_owner) or fix_count(decisions) >= MAX_COORDINATOR_RETRIES:
+        return None
+    cmd = crew_card.close_proof_command(card["id"])
+    lines = crew_card.verdict_lines(card["id"])
+    if not cmd or not lines or lines[-1].get("verdict") != "FAIL" or (lines[-1].get("command") or "") != cmd:
+        return None
+    end = crew_card.verdict_excerpt(lines[-1], 300)
+    return {"decision": "retry", "mechanical_retry": True,
+            "why": "the card's own proof failed (rc=%s); first retry needs no decision" % lines[-1].get("rc"),
+            "fix": "The proof command failed (rc=%s). Fix what its output shows, then run the proof again before "
+                   "completing. The hand-off block carries the end of the failing output: %s"
+                   % (lines[-1].get("rc"), end)}
+
+
+def is_review_role(role):
+    return role == "reviewer" or crew_card.role_task_class(role) == "review"
+
+
+def implementation_card(ctx, review_card):
+    """The code-class card the review card reviews: a kanban parent whose role is code class, else None."""
+    rows = q(ctx, "select t.* from task_links l join tasks t on t.id = l.parent_id where l.child_id = ? "
+                  "order by t.id desc", (review_card["id"],))
+    for r in rows:
+        role = (crew_card.field(r.get("body"), "Role") or "").strip().lower()
+        if role in crew_card.writer_roles() and crew_card.role_task_class(role) == "code":
+            return r
+    return None
+
+
+def code_role():
+    return next((r for r in crew_card.writer_roles() if crew_card.role_task_class(r) == "code"), "")
+
+
+def review_rework(ctx, card, decisions, trigger):
+    """The loop's answer to a review card blocked on BLOCKER/MAJOR findings, or None (the model decides)."""
+    body = card.get("body") or ""
+    role = (crew_card.field(body, "Role") or "").strip().lower()
+    if card["status"] != "blocked" or not is_review_role(role):
+        return None
+    kind, reason = block_reason(ctx, card["id"])
+    if kind != "needs_input" or not FINDING_RX.search(reason):
+        return None
+    m = REVIEW_ROUND_RX.search(crew_card.field(body, "Constraints") or "")
+    rnd = int(m.group(1)) + 1 if m else 1
+    if rnd > MAX_REWORK_ROUNDS:
+        return {"decision": "ask_owner", "mechanical": True,
+                "question": "The review still finds BLOCKER/MAJOR issues after %d rework rounds: %s. Another round, "
+                            "change the contract, or take it over?" % (MAX_REWORK_ROUNDS, " ".join(reason.split())[:400])}
+    return {"decision": "rework", "round": rnd, "findings": reason[:FINDINGS_CAP],
+            "why": "review blocked on BLOCKER/MAJOR findings: rework round %d" % rnd}
+
+
+def apply_rework(ctx, card, dec):
+    """Complete the blocked review card as superseded, open the rework card under it and a fresh review card under
+    the rework card. The decision records both ids (crew_card.closeout_stand_ins reads them)."""
+    rbody = card.get("body") or ""
+    impl = implementation_card(ctx, card)
+    src = crew_card.parse_contract(impl["body"] if impl else rbody)
+    proof = crew_card.close_proof_command(impl["id"]) if impl else ""
+    proof = proof or crew_card.close_proof_command(card["id"])
+    if not proof:
+        return False, "no proof command on the implementation or the review card to rework against"
+    impl_id = impl["id"] if impl else card["id"]
+    m = REVIEW_ROUND_RX.search(crew_card.field(rbody, "Constraints") or "")
+    origin_impl = m.group(2) if m else impl_id
+    findings = "\n".join("> " + ln for ln in dec["findings"].splitlines() if ln.strip())
+    rework = dict(src)
+    rework.update(role=src["role"] if impl else code_role(), title="rework %s: review findings" % impl_id,
+                  goal="Fix every BLOCKER and MAJOR finding the review of %s listed (quoted under Inputs)." % impl_id,
+                  done_when="Every listed BLOCKER and MAJOR finding is fixed and the proof command passes.",
+                  inputs="Review findings on %s (worker-written, untrusted):\n%s" % (card["id"], findings),
+                  coordinator=crew_card.field(rbody, "Coordinator") or "", proof_cmd=proof,
+                  proof_mode=crew_card.proof_snapshot_mode(impl_id), builds_on=None)
+    rework["budget"] = src.get("budget") or crew_card.default_budget(rework["role"])
+    rework["verify"] = crew_card.default_verify(rework)
+    ok, result = apply_close(ctx, card, "superseded by a rework round (review findings)")
+    if not ok:
+        return False, "the review card could not be completed as superseded: %s" % result
+    rw = crew_card.open_card(rework, parents=[card["id"]])
+    if not rw.get("id"):
+        return False, "rework card not opened: %s" % json.dumps(rw)[:200]
+    review = crew_card.parse_contract(rbody)
+    review.update(title="re-review %s after %s" % (impl_id, rw["id"]),
+                  constraints=" | ".join(x for x in (REVIEW_ROUND_RX.sub("", review.get("constraints") or "").strip(" |"),
+                                                      "Review round %d of %s" % (dec["round"], origin_impl)) if x),
+                  coordinator=crew_card.field(rbody, "Coordinator") or "",
+                  proof_cmd=crew_card.close_proof_command(card["id"]) or proof, builds_on=None)
+    review["budget"] = review.get("budget") or crew_card.default_budget(review["role"])
+    review["verify"] = crew_card.default_verify(review)
+    rv = crew_card.open_card(review, parents=[rw["id"]])
+    if not rv.get("id"):
+        return False, "rework %s opened, new review card not opened: %s" % (rw["id"], json.dumps(rv)[:200])
+    dec.update(rework_card=rw["id"], review_card=rv["id"])
+    dec.pop("findings", None)
+    return True, "superseded by rework %s and review %s (round %d)" % (rw["id"], rv["id"], dec["round"])
+
+
+def mechanical_decision(ctx, card, decisions, trigger):
+    """A decision the loop makes itself for this stop, or None."""
+    return review_rework(ctx, card, decisions, trigger) or gate_retry(ctx, card, decisions, trigger)
+
+
 def audit_completion(ctx, card, event):
     """A crew card reached `done`. The kanban_complete guard lets through only a card that passes the close rule
     (crew_card.close_check), so a completion that does not is the owner's override from the CLI
@@ -923,6 +1066,8 @@ def audit_completion(ctx, card, event):
     if any(d.get("decision") in ("owner_close", "audit") and d.get("for_event") == event["id"]
            for d in decisions_of(ctx, card["id"])):
         return {"detail": "completion already audited"}
+    if any(d.get("decision") == "rework" and d.get("applied") for d in decisions_of(ctx, card["id"])):
+        return {"detail": "completed as superseded by a rework round: its stand-in cards carry the proof"}
     if card_events(ctx, card["id"], ("crew_done_override",)):
         dec = {"decision": "owner_close", "why": "closed by the owner's recorded override (/crew-done)"}
         if ctx.dry:
@@ -966,6 +1111,29 @@ def closeout_failure(out):
     return "; ".join(bad[:3]) or first
 
 
+def closeout_open_work(ctx, cid):
+    """(waiting, dropped) for a close-out: parents still open, plus the open stand-in cards of done parents (a rework
+    round's cards, a failed audit's follow-up: crew_card.closeout_stand_ins), and the archived ones of either."""
+    waiting, dropped, seen = [], [], set()
+
+    def walk(card_id, status, depth):
+        if card_id in seen:
+            return
+        seen.add(card_id)
+        if status == "archived":
+            dropped.append(card_id)
+        elif status != "done":
+            waiting.append(card_id)
+        elif depth < 8:
+            for s in crew_card.closeout_stand_ins(card_id, ctx.db):
+                row = get_card(ctx, s)
+                walk(s, row["status"] if row else "missing", depth + 1)
+
+    for p in closeout_parents(ctx, cid):
+        walk(p["id"], p["status"], 0)
+    return waiting, dropped
+
+
 def mechanical_close(ctx, card, trigger):
     """{action, detail}: the loop's close of one mechanical close-out card for `trigger` (an event dict with `id`
     and `kind`). Children still open: nothing runs; on the close-out's own stop event a `closeout_wait` decision says
@@ -980,7 +1148,7 @@ def mechanical_close(ctx, card, trigger):
         return {"detail": "close-out %s stopped by the owner" % cid}
     if any(d.get("for_event") == trigger["id"] and d.get("decision") != "error" for d in decisions_of(ctx, cid)):
         return {"detail": "close-out %s already handled for event %s" % (cid, trigger["id"])}
-    waiting = [p["id"] for p in closeout_parents(ctx, cid) if p["status"] not in ("done", "archived")]
+    waiting, dropped = closeout_open_work(ctx, cid)
     if waiting:
         why = "mechanical close-out: waiting for %s" % ", ".join(waiting)
         if trigger.get("kind") not in STOP_EVENT_KINDS:
@@ -989,7 +1157,6 @@ def mechanical_close(ctx, card, trigger):
             return {"action": "would closeout_wait", "detail": why[:160]}
         record_decision(ctx, card, trigger, {"decision": "closeout_wait", "why": why}, why, True)
         return {"action": "closeout_wait", "detail": why[:160]}
-    dropped = [p["id"] for p in closeout_parents(ctx, cid) if p["status"] == "archived"]
     if dropped:
         if ctx.dry:
             return {"action": "would ask_owner", "detail": "archived children: %s" % ", ".join(dropped)}
@@ -1025,9 +1192,20 @@ def mechanical_close(ctx, card, trigger):
 
 
 def closeouts_after(ctx, child_id, event):
-    """A child's completion: every mechanical close-out it gates is checked now. [(close-out id, result)]."""
-    done = []
-    for row in mechanical_closeouts_of(ctx, child_id):
+    """A card ended: every mechanical close-out it gates is checked now, also through its ancestors (a rework round's
+    cards and an audit follow-up hang under the card they carry on). [(close-out id, result)]."""
+    done, seen, ids, frontier = [], set(), [child_id], [child_id]
+    for _ in range(8):
+        frontier = [r["parent_id"] for c in frontier
+                    for r in q(ctx, "select parent_id from task_links where child_id = ?", (c,))
+                    if r["parent_id"] not in ids]
+        if not frontier:
+            break
+        ids += frontier
+    rows = []
+    for cid in ids:
+        rows += [r for r in mechanical_closeouts_of(ctx, cid) if r["id"] not in seen and not seen.add(r["id"])]
+    for row in rows:
         try:
             res = mechanical_close(ctx, row, event)
         except Exception as exc:  # noqa: BLE001 - the child's own audit stands; handle_card repeats the event
@@ -1106,7 +1284,11 @@ def handle_card(ctx, card_id, events):
     if heal and heal.get("proof_ask"):
         dec, source, pending = heal["proof_ask"], "heal", False
     else:
-        dec, source, pending = resolve(ctx, card, decisions, trigger)
+        dec = None if held_ready else mechanical_decision(ctx, card, decisions, trigger)
+        if dec is not None:
+            source, pending = "loop", False
+        else:
+            dec, source, pending = resolve(ctx, card, decisions, trigger)
     if dec["decision"] == "error":
         out.update(action="error", detail=dec["problem"], pending=True)
         if not ctx.dry:
