@@ -478,6 +478,39 @@ class SplitPlanTests(CardTestCase):
                 self.assertEqual(want, crew_card.cmd_closeout(mock.Mock(cards="t_2")), status)
 
 
+    def test_a_plain_proof_closeout_is_opened_blocked_and_marked_mechanical(self):
+        crew_card.run_plan({"title": "t", "goal": "g", "children": [dict(self.CHILD, proof_cmd=self.PROOF)]})
+        closeout = self.made[-1]
+        self.assertEqual("blocked", closeout.get("initial_status"))
+        self.assertTrue(crew_card.mechanical_closeout(closeout["body"]))
+
+    def test_after_links_earlier_siblings_and_names_them_on_builds_on(self):
+        kids = [dict(self.CHILD, title="scout", proof_cmd=self.PROOF),
+                dict(self.CHILD, title="code", artifact="b.rs", proof_cmd=self.PROOF, after=[1]),
+                dict(self.CHILD, title="review", artifact="c.md", proof_cmd=self.PROOF, after=[2, 1, 2])]
+        res = crew_card.run_plan({"title": "t", "goal": "g", "children": kids})
+        parent = self.made[0]["id"]
+        ids = [c["id"] for c in res["children"]]
+        by = {m["id"]: m for m in self.made}
+        self.assertEqual([parent], by[ids[0]]["parents"])
+        self.assertEqual([parent, ids[0]], by[ids[1]]["parents"])
+        self.assertEqual([parent, ids[0], ids[1]], by[ids[2]]["parents"])
+        self.assertEqual([ids[0]], crew_card.builds_on_ids(by[ids[1]]["body"]))
+        self.assertEqual([ids[0], ids[1]], crew_card.builds_on_ids(by[ids[2]]["body"]))
+        self.assertNotIn("Builds on", by[ids[0]]["body"])
+        self.assertNotIn("after", crew_card.parse_contract(by[ids[1]]["body"]))
+
+    def test_after_refuses_forward_self_out_of_range_and_non_integers(self):
+        for after, word in (([2], "later child"), ([1], "itself"), ([5], "1-2"), (["1"], "integers"), (1, "list")):
+            kids = [dict(self.CHILD, proof_cmd=self.PROOF, after=after if word == "later child" else None),
+                    dict(self.CHILD, artifact="b", proof_cmd=self.PROOF)]
+            if word != "later child":
+                kids[1]["after"] = [2] if word == "itself" else after
+            with self.subTest(after=after), self.assertRaises(ValueError) as cm:
+                crew_card.run_plan({"title": "t", "goal": "g", "children": kids})
+            self.assertIn(word, str(cm.exception))
+        self.assertEqual([], self.made)
+
     def test_a_script_proof_closeout_is_independent_and_goes_to_the_verifier_not_a_missing_script_run(self):
         script = "python3 /srv/site/.crew/verify.py"
         crew_card.run_plan({"title": "t", "goal": "g", "children": [dict(self.CHILD)]}, closeout_proof=script)

@@ -420,10 +420,22 @@ def _card_status(db, card_id):
         return "?"
 
 
-def park_ready(db, board, snapshot, mark, warn_priority=None):
+def _metered_by(card, provider):
+    """Does the governor's meter (one provider's allowance) cover this card? Its effective provider is its own
+    pin, else the assignee profile's. A card on another provider is never parked by this meter: one provider's
+    exhausted allowance says nothing about another's. An unknown provider stays covered (fail safe)."""
+    if not provider:
+        return True
+    eff = card.get("provider") or (crew_card.profile_model(card["assignee"])[0] if card.get("assignee") else None)
+    return not eff or str(eff).strip().lower() == str(provider).strip().lower()
+
+
+def park_ready(db, board, snapshot, mark, warn_priority=None, provider=None):
     actions = []
     for card in _ready_cards(db):
         if warn_priority is not None and card["priority"] > warn_priority:
+            continue
+        if not _metered_by(card, provider):
             continue
         pool = crew_card.card_pool(card["assignee"], card["provider"], card["model"])
         if not pool_parks(snapshot.get("level", ""), pool):
@@ -492,9 +504,10 @@ def govern(board=None, monitor=None, now=None):
     elif snapshot["level"] == "WARN":
         actions = release_owned(db, board, snapshot, "HOLD cleared", high_priority_only=True,
                                 warn_priority=config["warn_priority"])
-        actions += park_ready(db, board, snapshot, USAGE_WARN_MARK, warn_priority=config["warn_priority"])
+        actions += park_ready(db, board, snapshot, USAGE_WARN_MARK, warn_priority=config["warn_priority"],
+                              provider=config.get("provider"))
     else:
-        actions = park_ready(db, board, snapshot, USAGE_HOLD_MARK)
+        actions = park_ready(db, board, snapshot, USAGE_HOLD_MARK, provider=config.get("provider"))
     return {"snapshot": snapshot, "actions": actions}
 
 

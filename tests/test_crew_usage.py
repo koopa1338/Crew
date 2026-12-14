@@ -482,13 +482,25 @@ class GovernorTests(SettingsCase):
 
     def test_unknown_pool_parks_at_hold_only(self):
         card = self.add(0)
-        self.pin(card, "mystery-1", "mystery-provider")
+        self.pin(card, "mystery-1", None)       # no provider anywhere: unknown, so the meter still covers it
         mon = self.meter_monitor(rolling=70)
         crew_usage.govern(monitor=mon, now=NOW)
         self.assertEqual("ready", self.status(card), "an unknown pool is not parked at WARN")
         mon.state["rolling"] = 95
         crew_usage.govern(monitor=mon, now=NOW)
         self.assertEqual("blocked", self.status(card), "an unknown pool is fail-safe at HOLD")
+
+    def test_a_card_on_another_provider_is_never_parked_by_this_meter(self):
+        pinned = self.add(0)
+        self.pin(pinned, "claude-sonnet-5-5", "anthropic")
+        d = os.path.join(_TMP, "home", "profiles", "anthropic-prof")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("model: {default: claude-sonnet-5-5, provider: anthropic}\n")
+        by_profile = K.add_card(self.conn, "ready", assignee="anthropic-prof")
+        crew_usage.govern(monitor=self.meter_monitor(rolling=99), now=NOW)
+        self.assertEqual(("ready", "ready"), (self.status(pinned), self.status(by_profile)),
+                         "an opencode-go allowance says nothing about an anthropic card")
 
     def test_off_switch_makes_no_meter_call_and_releases_only_governor_cards(self):
         card = self.add(0)

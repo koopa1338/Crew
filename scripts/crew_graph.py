@@ -886,7 +886,7 @@ def decision_label(rec):
         "split": "coordinator split it", "close": "coordinator closed it",
         "verify": "coordinator ran the proof", "abandon": "coordinator abandoned it",
         "ask_owner": "coordinator asked the owner", "error": "coordinator could not decide",
-        "owner_close": "the owner closed it",
+        "owner_close": "the owner closed it", "closeout_wait": "coordinator waits for the child cards",
     }
     if kind == "audit":  # the coordinator's re-run of the proof after completion: pass, or fail with a follow-up
         outcome = str(rec.get("outcome") or "")

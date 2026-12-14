@@ -228,8 +228,8 @@ class RepeatHealTests(unittest.TestCase):
 class CeilingTests(unittest.TestCase):
     def contract(self, **kw):
         c = {"role": "worker", "goal": "g", "artifact": "a", "lands": "f.py", "audience": "me",
-             "done_when": "done", "proof_cmd": "true", "model": "deepseek-v4.1-flash",
-             "provider": "opencode-go"}
+             "done_when": "done", "proof_cmd": "true", "model": "claude-opus-5-5",
+             "provider": "anthropic"}
         c.update(kw)
         return c
 
@@ -241,7 +241,7 @@ class CeilingTests(unittest.TestCase):
         with mock.patch.object(crew_card, "roles_defaults",
                                return_value={"model_ceiling": {"worker": "cheap"},
                                              "roles": shipped_policy()["roles"],
-                                             "allowance_pool": shipped_policy()["allowance_pool"]}):
+                                             "allowance_pool": {"anthropic": {"_default": "paid", "free": []}}}):
             refusal = crew_card.pin_ceiling_refusal("worker", "code", "strong")
             self.assertIn("worker", refusal)
             self.assertIn("cheap", refusal)
@@ -249,8 +249,8 @@ class CeilingTests(unittest.TestCase):
             self.assertTrue(any("ceiling" in g for g in gaps), gaps)
             with mock.patch.object(crew_card, "_append_card_event", return_value=True) as event:
                 crew_card.finish_card("t_x", self.contract(allow_expensive="foundation card"),
-                                      "crew-worker", pick={"provider": "opencode-go",
-                                                           "model": "deepseek-v4.1-flash",
+                                      "crew-worker", pick={"provider": "anthropic",
+                                                           "model": "claude-opus-5-5",
                                                            "task_class": "code"})
             kinds = [call.args[1] for call in event.call_args_list]
             self.assertIn("expensive_pin", kinds)
@@ -259,20 +259,26 @@ class CeilingTests(unittest.TestCase):
         with mock.patch.object(crew_card, "roles_defaults",
                                return_value={"model_ceiling": {"worker": "cheap"},
                                              "roles": shipped_policy()["roles"],
-                                             "allowance_pool": shipped_policy()["allowance_pool"]}):
+                                             "allowance_pool": {"anthropic": {"_default": "paid", "free": []}}}):
             self.assertEqual("", crew_card.pin_ceiling_refusal("worker", "code", "strong",
                                                                "foundation card"))
 
 
 class FallbackBlocklistTests(unittest.TestCase):
-    def test_the_shipped_blocklist_blocks_subq_for_the_three_roles(self):
-        for role in ("worker", "verifier", "coordinator"):
-            self.assertTrue(crew_card.is_fallback_blocked(role, "opencode-go", "subq-savant-1.4-free"), role)
-        self.assertFalse(crew_card.is_fallback_blocked("worker", "opencode-go", "deepseek-v4.1-flash"))
+    def test_the_shipped_blocklist_is_empty(self):
+        self.assertEqual({}, shipped_policy()["fallback_blocklist"])
+        self.assertFalse(crew_card.is_fallback_blocked("worker", "anthropic", "claude-haiku-5-5"))
+
+    def test_a_blocklist_entry_blocks_only_that_role_and_model(self):
+        with mock.patch.object(crew_card, "roles_defaults", return_value={"fallback_blocklist": {
+                "worker": [{"provider": "anthropic", "model": "claude-haiku-5-5", "why": "fixture"}]}}):
+            self.assertTrue(crew_card.is_fallback_blocked("worker", "anthropic", "claude-haiku-5-5"))
+            self.assertFalse(crew_card.is_fallback_blocked("verifier", "anthropic", "claude-haiku-5-5"))
+            self.assertFalse(crew_card.is_fallback_blocked("worker", "anthropic", "claude-sonnet-5-5"))
 
     def test_an_empty_blocklist_changes_nothing(self):
         with mock.patch.object(crew_card, "roles_defaults", return_value={"fallback_blocklist": {}}):
-            self.assertFalse(crew_card.is_fallback_blocked("worker", "opencode-go", "subq-savant-1.4-free"))
+            self.assertFalse(crew_card.is_fallback_blocked("worker", "anthropic", "claude-haiku-5-5"))
 
 
 if __name__ == "__main__":

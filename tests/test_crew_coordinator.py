@@ -452,6 +452,97 @@ class CompletionAuditTests(unittest.TestCase):
         self.assertTrue(cc.pass_line("t_1"))
 
 
+class MechanicalCloseoutTests(unittest.TestCase):
+    """A plan close-out with a plain proof (`Close-out: mechanical`) is closed by the loop, never by a session or the
+    model: nothing runs while a child is open, PASS completes it once, FAIL comments and asks the owner once."""
+
+    BODY = ("Role: coordinator\nCoordinator: proof/x\nClose-out: mechanical\nGOAL: close out t_p\n\n"
+            "Done when: every child card is done and its latest verdict line is PASS.\n\nproof command: true\n")
+
+    def setUp(self):
+        build_db()
+        self.ctx = cc.Ctx(_DB, None, dry=False, decider=lambda ctx, path: self.fail("the model was asked"),
+                          say=lambda *_: None)
+        add_card("t_c1", status="running", block_kind=None)
+        add_card("t_c2", status="done", block_kind=None)
+        add_card("t_x", status="blocked", body=self.BODY, block_kind=None)
+        sql("insert into task_links values ('t_c1', 't_x'), ('t_c2', 't_x')")
+        self.closed, self.asked, self.comments = [], [], []
+        for p in (mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": _DB}),
+                  mock.patch.object(cc.crew_heal, "heal_card", lambda card, dry: self.fail("a close-out was healed")),
+                  mock.patch.object(cc, "apply_close", lambda ctx, card, why: (self.closed.append(card["id"]) or True,
+                                                                               "completed")),
+                  mock.patch.object(cc, "apply_ask_owner", lambda ctx, card, q, d="": (self.asked.append(q) or True,
+                                                                                       "asked")),
+                  mock.patch.object(cc, "kanban", lambda *a, **k: self.comments.append(a))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def evs(self, cid):
+        return cc.q(self.ctx, "select id, kind, payload, created_at from task_events where task_id = ? order by id",
+                    (cid,))
+
+    def test_the_marker_is_only_on_a_coordinator_card(self):
+        self.assertTrue(cc.crew_card.mechanical_closeout(self.BODY))
+        self.assertFalse(cc.crew_card.mechanical_closeout(self.BODY.replace("Role: coordinator", "Role: worker")))
+        self.assertFalse(cc.crew_card.mechanical_closeout(CREW_BODY))
+
+    def test_its_own_block_while_a_child_runs_records_a_wait_and_runs_nothing(self):
+        ev = add_event("t_x", "blocked")
+        with mock.patch.object(cc, "run_verdict", side_effect=AssertionError("ran too early")):
+            got = cc.handle_card(self.ctx, "t_x", self.evs("t_x"))
+        self.assertEqual("closeout_wait", got["action"])
+        self.assertEqual([("closeout_wait", ev)], [(d["decision"], d["for_event"]) for d in events("t_x", "crew_decision")])
+        with mock.patch.object(cc, "run_verdict", side_effect=AssertionError("ran too early")):
+            self.assertIn("already handled", cc.handle_card(self.ctx, "t_x", self.evs("t_x"))["detail"])
+
+    def test_the_last_child_completing_closes_it_on_pass_once(self):
+        sql("update tasks set status = 'done' where id = 't_c1'")
+        ev = add_event("t_c1", "completed")
+        with mock.patch.object(cc, "audit_completion", lambda ctx, card, e: {"action": "skip", "detail": ""}), \
+                mock.patch.object(cc, "run_verdict", return_value=(0, "rc=0")) as run:
+            got = cc.handle_card(self.ctx, "t_c1", self.evs("t_c1"))
+            again = cc.handle_card(self.ctx, "t_c1", self.evs("t_c1"))
+        run.assert_called_once_with("t_x")
+        self.assertEqual("close-out:close", got["action"])
+        self.assertIn("already handled", again["detail"])
+        self.assertEqual(["t_x"], self.closed)
+        rec = events("t_x", "crew_decision")
+        self.assertEqual([("close", True, ev)], [(d["decision"], d.get("mechanical"), d["for_event"]) for d in rec])
+
+    def test_a_failing_proof_comments_the_output_and_asks_the_owner_once(self):
+        sql("update tasks set status = 'done' where id = 't_c1'")
+        add_event("t_c1", "completed")
+        out = "t_c1 status=done latest_verdict=FAIL\nt_c2 status=done latest_verdict=PASS\n"
+        with mock.patch.object(cc, "audit_completion", lambda ctx, card, e: {"action": "skip", "detail": ""}), \
+                mock.patch.object(cc, "run_verdict", return_value=(1, out)) as run:
+            cc.handle_card(self.ctx, "t_c1", self.evs("t_c1"))
+            cc.handle_card(self.ctx, "t_c1", self.evs("t_c1"))
+        run.assert_called_once()
+        self.assertEqual([], self.closed)
+        self.assertEqual(1, len(self.asked))
+        self.assertIn("t_c1 status=done latest_verdict=FAIL", self.asked[0])
+        self.assertEqual(1, len(self.comments))
+        self.assertEqual(["ask_owner"], [d["decision"] for d in events("t_x", "crew_decision")])
+
+    def test_an_archived_last_child_asks_the_owner_instead_of_running_the_proof(self):
+        sql("update tasks set status = 'archived' where id = 't_c1'")
+        add_event("t_c1", "archived")
+        with mock.patch.object(cc, "run_verdict", side_effect=AssertionError("proof cannot pass")):
+            got = cc.handle_card(self.ctx, "t_c1", self.evs("t_c1"))
+        self.assertEqual("close-out:ask_owner", got["action"])
+        self.assertEqual(1, len(self.asked))
+        self.assertIn("t_c1", self.asked[0])
+
+    def test_an_error_keeps_the_childs_event_pending(self):
+        sql("update tasks set status = 'done' where id = 't_c1'")
+        add_event("t_c1", "completed")
+        with mock.patch.object(cc, "audit_completion", lambda ctx, card, e: {"action": "skip", "detail": ""}), \
+                mock.patch.object(cc, "run_verdict", side_effect=OSError("db locked")):
+            got = cc.handle_card(self.ctx, "t_c1", self.evs("t_c1"))
+        self.assertTrue(got["pending"])
+
+
 class AuditProofTests(unittest.TestCase):
     """The coordinator re-runs the proof of every completed writer card, once per `completed` event: a FAIL
     comments on the done card and opens one follow-up card under it; the chain is capped and then asks the owner."""
@@ -940,6 +1031,6 @@ class UntrustedFeedTests(unittest.TestCase):
         src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "scripts/crew_coordinator.py"), encoding="utf-8").read()
         self.assertIn('untrusted(" ".join(str(r["summary"]', src)          # run summaries / errors
-        self.assertIn('untrusted(" ".join(str(v.get("output_head")', src)  # verdict output
+        self.assertIn('untrusted(crew_card.verdict_excerpt(v', src)  # verdict output
         self.assertIn("untrusted(hand)", src)                              # the hand-off
         self.assertIn('untrusted(log[-max(room, 0):])', src)               # the log tail

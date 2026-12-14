@@ -241,6 +241,25 @@ refusal names the missing fields: ask the owner for exactly those through `clari
 with different artifacts go through `crew_plan(spec={...the plan object...})`
 instead (at most 6 children, never two writers on one artifact; the tool refuses an incomplete child).
 
+## 4b. Software work - bug fixes and features
+
+When `<crew-facts>` lists an implementation role (e.g. `coder`) and a review role (e.g. `reviewer`), shape code
+work like this, without asking the owner about the shape:
+
+- Bug fix: ONE implementation card. Done when: the reported behaviour is gone AND a regression test that failed
+  before the fix passes. Proof: the narrow test that covers the bug, then the project's gate, as one command
+  (`cd /abs/repo && cargo test -p crate regression_name && cargo clippy --all-targets -- -D warnings`,
+  `cd /abs/repo && pytest tests/test_x.py -q && ruff check .`). `Verify: proof`. No reviewer card unless the owner
+  asks, or the fix touches auth, money, data migration or a public API.
+- Feature: `crew_plan` with ordered children. Add a scout child first only when the code location is unknown;
+  then the implementation child (`after: [1]` when there is a scout), then the review child `after` it. The
+  implementation child carries the acceptance criteria in Done when and the gate as proof. The review child's
+  artifact is a findings note on the card, its proof the same gate command (cheap, `Verify: proof`, never a
+  `.crew/` script), and its Done when "no BLOCKER or MAJOR finding open".
+- Always name the repo root and the gate command the project already uses (Makefile, justfile, CI workflow):
+  one read-only look at the repo root is enough to find it. Never invent a gate the project does not run.
+- Never open a review card for docs-only or config-only changes.
+
 ## Boards and resuming cards (owner commands, no model)
 
 The board a command acts on is the first of: a pinned `HERMES_KANBAN_DB`; an explicit `--board SLUG`; inside a

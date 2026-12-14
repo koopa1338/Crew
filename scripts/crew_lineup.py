@@ -37,10 +37,15 @@ MAX_JSON = 256 * 1024
 MAX_FILE = 64 * 1024
 FETCH_TIMEOUT = 20
 TEXTS = ("soul", "brief", "skill")
-TOP_KEYS = ("name", "description", "inherit", "roles")
+TOP_KEYS = ("name", "description", "inherit", "core", "roles")
 ROLE_KEYS = ("name", "purpose", "description", "artifact", "proof", "task_class", "model", "provider", "base_url",
-             "toolsets", "no_toolsets", "budget_tokens", "max_turns", "skills_extra", "inherit",
+             "fallback_providers", "toolsets", "no_toolsets", "budget_tokens", "max_turns", "skills_extra", "inherit",
              "soul", "soul_file", "brief", "brief_file", "skill", "skill_file")
+# The core roles a lineup may tune: only their model, fallback chain, turn cap and token budget. Their toolsets,
+# persona and guards stay the shipped ones, because the card contract relies on them.
+CORE_ROLES = ("coordinator", "verifier")
+CORE_KEYS = ("model", "provider", "base_url", "fallback_providers", "max_turns", "budget_tokens")
+FALLBACK_KEYS = ("provider", "model")
 # What a role profile takes from which profile (it is created bare): `env` its credentials (.env and the credential
 # sections of config.yaml), `hooks` the shell hooks, `skills` skills beyond the crew's own, `mcp` MCP servers. env and
 # hooks: a profile name ("owner" = the crew's owner profile) or false. skills and mcp, the sets, also take a list (exactly
@@ -528,12 +533,7 @@ def _validate(data, default_name, files_root, sources=None):
             errs.append("%s: task_class must be one of %s" % (label, "|".join(TASK_CLASSES)))
             tc = "code"
         n["task_class"] = tc
-        for k in ("model", "provider", "base_url"):
-            v = r.get(k)
-            if v is not None and (not _one_line(v) or re.search(r"[\s\[\],]", v.strip())):
-                errs.append("%s: %s must be a single word/URL" % (label, k))
-                v = None
-            n[k] = v.strip() if isinstance(v, str) else None
+        _model_fields(r, label, errs, n)
         for k in ("toolsets", "no_toolsets"):
             v = r.get(k, [])
             if not isinstance(v, list) or not all(isinstance(t, str) and TOOLSET_RX.match(t) for t in v):
@@ -589,7 +589,76 @@ def _validate(data, default_name, files_root, sources=None):
             n[t + "_text"] = "\n\n".join(parts) if parts else _fill(
                 _template({"soul": "SOUL.md", "brief": "brief.md", "skill": "skill.md"}[t]), rn_s, purpose).strip()
         out_roles.append(n)
-    return {"name": name, "description": desc.strip(), "inherit": top_inherit, "roles": out_roles}, errs
+    core = _core(data.get("core"), shipped, errs)
+    return {"name": name, "description": desc.strip(), "inherit": top_inherit, "core": core, "roles": out_roles}, errs
+
+
+def _model_fields(r, label, errs, n):
+    """model, provider, base_url (single words) and fallback_providers ([{provider, model}] or None) of a role or core
+    block into n."""
+    for k in ("model", "provider", "base_url"):
+        v = r.get(k)
+        if v is not None and (not _one_line(v) or re.search(r"[\s\[\],]", v.strip())):
+            errs.append("%s: %s must be a single word/URL" % (label, k))
+            v = None
+        n[k] = v.strip() if isinstance(v, str) else None
+    fb = r.get("fallback_providers")
+    ok = fb is None or (isinstance(fb, list) and all(
+        isinstance(i, dict) and set(i) <= set(FALLBACK_KEYS) and all(_one_line(i.get(k)) for k in FALLBACK_KEYS)
+        for i in fb))
+    if not ok:
+        errs.append("%s: fallback_providers must be a list of {\"provider\": ..., \"model\": ...}" % label)
+        fb = None
+    n["fallback_providers"] = [{k: i[k].strip() for k in FALLBACK_KEYS} for i in fb] if fb is not None else None
+
+
+def _core_template_keys(role):
+    """The keys the shipped core template sets, or None when it cannot be read (validation then skips the check)."""
+    try:
+        with open(os.path.join(package_dir(), "templates", "profiles", role, "settings.conf"), encoding="utf-8") as fh:
+            return {m.group(1) for m in re.finditer(r"^([A-Za-z0-9_.]+)\s*=", fh.read(), re.M)}
+    except (OSError, LineupError):
+        return None
+
+
+def _core(v, shipped, errs):
+    """{coordinator: {...}, verifier: {...}} the lineup tunes; a core role it does not name is {}."""
+    out = {c: {} for c in CORE_ROLES}
+    if v is None:
+        return out
+    if not isinstance(v, dict):
+        errs.append("core must be an object keyed by %s" % " | ".join(CORE_ROLES))
+        return out
+    budgets = {r.get("name"): r.get("budget_tokens") for r in shipped.get("roles", []) if isinstance(r, dict)}
+    for c, spec in v.items():
+        label = "core %r" % c
+        if c not in CORE_ROLES:
+            errs.append("core: unknown role %r (only %s)" % (c, ", ".join(CORE_ROLES)))
+            continue
+        if not isinstance(spec, dict):
+            errs.append("%s: must be an object" % label)
+            continue
+        for k in spec:
+            if k not in CORE_KEYS:
+                errs.append("%s: unknown key %r (only %s)" % (label, k, ", ".join(CORE_KEYS)))
+        n = {"name": c}
+        _model_fields(spec, label, errs, n)
+        conf = _core_template_keys(c)
+        for k, ck in (("model", "model.default"), ("provider", "model.provider"), ("base_url", "model.base_url"),
+                      ("max_turns", "agent.max_turns"), ("fallback_providers", "fallback_providers")):
+            if spec.get(k) is not None and conf is not None and ck not in conf:
+                # install.py sets template keys and never unsets one: a key the shipped template lacks would stay
+                # on the (kept) core profile after the owner switches to another lineup
+                errs.append("%s: %s is not in the shipped %s template, so a later lineup switch could not reset "
+                            "it; set it in <Hermes home>/crew/templates/%s/settings.conf instead" % (label, k, c, c))
+        for k, dflt in (("budget_tokens", budgets.get(c)), ("max_turns", None)):
+            val = spec.get(k, dflt)
+            if val is not None and not _pos_int(val):
+                errs.append("%s: %s must be a positive integer" % (label, k))
+                val = dflt
+            n[k] = val
+        out[c] = n
+    return out
 
 
 def _load(path, files_root=None, name=None, sources=None):
@@ -627,47 +696,61 @@ def _inherit_conf(v):
     return json.dumps(v, sort_keys=True) if isinstance(v, dict) else v
 
 
-def _settings(role):
-    with open(os.path.join(package_dir(), "templates", "profiles", "worker", "settings.conf"), encoding="utf-8") as fh:
-        lines = fh.read().splitlines()
-    blocklisted = _crew_card().fallback_blocklist(role["name"])
-    subs = {"crew.role": role["name"], "platform_toolsets.cli": _conf_list(role["tools"])}
+def _effective_fallbacks(role, template="worker"):
+    """[{provider, model}] the role's profile falls back to: the lineup's own list when it names one, else the
+    template's chain restricted to the role's provider (a chain for another provider would send the role's prompts to
+    an account the lineup never named, usually without a key), minus every fallback_blocklist entry."""
+    if role.get("fallback_providers") is not None:
+        items = [dict(i) for i in role["fallback_providers"]]
+    else:
+        items = [{"provider": p, "model": m} for p, m in _template_fallbacks(template) if m]
+        if role.get("provider"):
+            items = [i for i in items if i["provider"] == role["provider"]]
+    return [i for i in items if not _crew_card().is_fallback_blocked(role["name"], i["provider"], i["model"])]
+
+
+def _patch_settings(text, role, template, subs):
+    """A template settings.conf with the role's values: subs replace keys in place (missing ones are appended), the
+    fallback chain is _effective_fallbacks, a toolset the role asks for leaves agent.disabled_toolsets."""
     for k in ("model", "provider", "base_url"):
         if role.get(k):
             subs["model.default" if k == "model" else "model." + k] = role[k]
     if role.get("max_turns"):
         subs["agent.max_turns"] = str(role["max_turns"])
-    if role.get("skills_extra"):
-        subs["skills_extra"] = _conf_list(role["skills_extra"])
-    if blocklisted:
-        kept = [(p, m) for p, m in _template_fallbacks("worker")
-                if not _crew_card().is_fallback_blocked(role["name"], p, m)]
-        subs["fallback_providers"] = json.dumps(
-            [{"provider": p, "model": m} for p, m in kept if m], separators=(",", ":"))
-    for k in INHERIT_KEYS:
-        subs["inherit." + k] = _inherit_conf(role["inherit"][k])
+    subs["fallback_providers"] = json.dumps(_effective_fallbacks(role, template), separators=(",", ":"))
     out, done = [], set()
-    for ln in lines:
+    for ln in text.splitlines():
         m = re.match(r"^([A-Za-z0-9_.]+)\s*=\s*(.*)$", ln)
-        if m and m.group(1) == "fallback_providers":
-            kept = [{k: v for k, v in item.items()}
-                    for item in json.loads(m.group(2).strip())
-                    if isinstance(item, dict) and item.get("model")
-                    and not _crew_card().is_fallback_blocked(role["name"], str(item.get("provider") or ""), str(item["model"]))]
-            out.append("fallback_providers = " + json.dumps(kept, separators=(",", ":")))
-            done.add("fallback_providers")
-            continue
         if m and m.group(1) in subs:
             out.append("%s = %s" % (m.group(1), subs[m.group(1)]))
             done.add(m.group(1))
-        elif m and m.group(1) == "agent.disabled_toolsets":
-            # a toolset the role asks for is taken off the disabled list
+        elif m and m.group(1) == "agent.disabled_toolsets" and role.get("tools"):
             cur = [t.strip() for t in m.group(2).strip().strip("[]").split(",") if t.strip()]
             out.append("agent.disabled_toolsets = " + _conf_list([t for t in cur if t not in role["tools"]]))
         else:
             out.append(ln)
     out += ["%s = %s" % (k, v) for k, v in subs.items() if k not in done]
     return "\n".join(out) + "\n"
+
+
+def _settings(role):
+    with open(os.path.join(package_dir(), "templates", "profiles", "worker", "settings.conf"), encoding="utf-8") as fh:
+        text = fh.read()
+    subs = {"crew.role": role["name"], "platform_toolsets.cli": _conf_list(role["tools"])}
+    if role.get("skills_extra"):
+        subs["skills_extra"] = _conf_list(role["skills_extra"])
+    for k in INHERIT_KEYS:
+        subs["inherit." + k] = _inherit_conf(role["inherit"][k])
+    return _patch_settings(text, role, "worker", subs)
+
+
+def _core_settings(core_role):
+    """The shipped coordinator or verifier settings.conf with the lineup's core overrides (model keys, fallback
+    chain, turn cap); every gate key stays the shipped one."""
+    with open(os.path.join(package_dir(), "templates", "profiles", core_role["name"], "settings.conf"),
+              encoding="utf-8") as fh:
+        text = fh.read()
+    return _patch_settings(text, core_role, core_role["name"], {})
 
 
 def _skill_md(role):
@@ -697,13 +780,19 @@ def _build_into(tmp, lu):
                         "tools_allowed": r["tools"], "model_class": "cheap", "brief": "briefs/%s.md" % r["name"],
                         "budget_tokens": r["budget_tokens"]})
     roles_json = dict(shipped)
-    roles_json["roles"] = [core["coordinator"]] + writers + [core["verifier"]]
+    tuned = {c: dict(core[c]) for c in CORE_ROLES}
+    for c in CORE_ROLES:
+        if lu["core"][c].get("budget_tokens"):
+            tuned[c]["budget_tokens"] = lu["core"][c]["budget_tokens"]
+    roles_json["roles"] = [tuned["coordinator"]] + writers + [tuned["verifier"]]
     roles_json["lineup"] = lu["name"]
     _write(os.path.join(tmp, "roles", "roles.json"), json.dumps(roles_json, indent=2, ensure_ascii=False) + "\n")
-    for c in ("coordinator", "verifier"):
+    for c in CORE_ROLES:
         os.makedirs(os.path.join(tmp, "roles", "briefs"), exist_ok=True)
         shutil.copy2(os.path.join(package_dir(), "roles", "briefs", c + ".md"), os.path.join(tmp, "roles", "briefs", c + ".md"))
         shutil.copytree(os.path.join(package_dir(), "templates", "profiles", c), os.path.join(tmp, "templates", "profiles", c))
+        if lu["core"][c]:
+            _write(os.path.join(tmp, "templates", "profiles", c, "settings.conf"), _core_settings(lu["core"][c]))
     for r in lu["roles"]:
         _write(os.path.join(tmp, "roles", "briefs", r["name"] + ".md"), r["brief_text"] + "\n")
         _write(os.path.join(tmp, "templates", "profiles", r["name"], "SOUL.md"), r["soul_text"] + "\n")
@@ -863,10 +952,21 @@ def _live_model_ids(provider=None):
 
 
 def _role_provider(role):
+    """The provider a role runs on: its own, else its template's model.provider, else its template's first
+    fallback provider."""
     prov = str(role.get("provider") or "").strip()
     if prov:
         return prov
-    for p, _m in _template_fallbacks(role.get("name")):
+    name = role.get("name")
+    tpl = name if name in ("coordinator", "worker", "content", "verifier") else "worker"
+    try:
+        with open(os.path.join(package_dir(), "templates", "profiles", tpl, "settings.conf"), encoding="utf-8") as fh:
+            m = re.search(r"^model\.provider\s*=\s*(\S+)", fh.read(), re.M)
+        if m:
+            return m.group(1)
+    except (OSError, LineupError):
+        pass
+    for p, _m in _template_fallbacks(name):
         if p:
             return p
     return ""
@@ -897,6 +997,15 @@ def _preview(lu):
     lines = ["Lineup %s%s" % (lu["name"], (": " + lu["description"]) if lu["description"] else ""),
              "Source: %s" % lu.get("source", ""),
              "Writer roles (%d), plus the shipped coordinator and verifier:" % len(lu["roles"])]
+    for c in CORE_ROLES:
+        t = lu.get("core", {}).get(c) or {}
+        if t:
+            lines.append("core %s: model %s | provider %s | base_url %s | fallback %s%s%s" % (
+                c, t.get("model") or "(template default)", t.get("provider") or "(template default)",
+                t.get("base_url") or "(none)",
+                ", ".join("%s:%s" % (i["provider"], i["model"]) for i in _effective_fallbacks(t, c)) or "(none)",
+                (" | max_turns %d" % t["max_turns"]) if t.get("max_turns") else "",
+                (" | budget %s tokens" % t["budget_tokens"]) if t.get("budget_tokens") else ""))
     for r in lu["roles"]:
         lines += ["", "== %s: %s" % (r["name"], r["purpose"]),
                   "task_class %s | toolsets %s | budget %s tokens%s" % (
@@ -906,7 +1015,7 @@ def _preview(lu):
                   "model: %s | provider: %s | base_url: %s | fallback: %s%s" % (
                       r.get("model") or "(template default)", r.get("provider") or "(template default)",
                       r.get("base_url") or "(none: the provider's own endpoint)",
-                      ", ".join(_fallback_chain(r["name"])),
+                      ", ".join("%s:%s" % (i["provider"], i["model"]) for i in _effective_fallbacks(r)) or "(none)",
                       _unknown_models(r, live=live_by_provider.get(_role_provider(r)), warned=warned)
                       + _fallback_flag(r)),
                   "artifact: %s" % r["artifact"], "proof: %s" % r["proof"]]
@@ -1005,6 +1114,10 @@ def needs_confirmation(lu):
         if why not in out[token]:
             out[token].append(why)
 
+    for c in CORE_ROLES:
+        b = (lu.get("core") or {}).get(c, {}).get("base_url")
+        if b:
+            note(urllib.parse.urlparse(b).hostname or b, "core %s: base_url %s" % (c, b))
     for r in lu["roles"]:
         if r.get("base_url"):
             host = urllib.parse.urlparse(r["base_url"]).hostname or r["base_url"]

@@ -223,7 +223,7 @@ class Build(LineupCase):
         self.assertIn("{prefix}coordinator", conf)
         fixer = open(os.path.join(out, "templates", "profiles", "fixer", "settings.conf")).read()
         self.assertIn("crew.role = fixer\n", fixer)
-        self.assertIn("model.default = muse-ember-1.1-free\n", fixer)  # template default kept
+        self.assertIn("model.default = claude-sonnet-5-5\n", fixer)  # template default kept
         skill = open(os.path.join(out, "skills", "crew-role-auditor", "SKILL.md")).read()
         self.assertTrue(skill.startswith("---\nname: crew-role-auditor\n"))
         self.assertIn("# Crew auditor pass", skill)
@@ -234,6 +234,57 @@ class Build(LineupCase):
         # rebuild is idempotent and leaves no temp dirs behind
         self.assertEqual(crew_lineup.build(name), out)
         self.assertEqual(sorted(os.listdir(os.path.join(self.crew, "lineup-build"))), ["mine"])
+
+    def test_core_overrides_and_provider_scoped_fallbacks(self):
+        name = self.lineup(
+            [role(model="claude-sonnet-5-5", provider="anthropic"),
+             role("fixer", purpose="Fixes.", provider="anthropic",
+                  fallback_providers=[{"provider": "anthropic", "model": "claude-haiku-5-5"}]),
+             role("plain", purpose="Template provider.")],
+            core={"coordinator": {"model": "claude-sonnet-5-5", "provider": "anthropic", "budget_tokens": 50000},
+                  "verifier": {"model": "claude-haiku-5-5", "provider": "anthropic", "max_turns": 20}})
+        out = crew_lineup.build(name)
+        conf = lambda r: open(os.path.join(out, "templates", "profiles", r, "settings.conf")).read()
+        self.assertIn("fallback_providers = []\n", conf("auditor"))
+        self.assertIn('fallback_providers = [{"provider":"anthropic","model":"claude-haiku-5-5"}]\n', conf("fixer"))
+        self.assertIn("fallback_providers = []\n", conf("plain"))
+        coord = conf("coordinator")
+        self.assertIn("model.default = claude-sonnet-5-5\n", coord)
+        self.assertIn("model.provider = anthropic\n", coord)
+        self.assertIn("fallback_providers = []\n", coord)
+        self.assertIn("crew.role = coordinator\n", coord)
+        self.assertIn("platform_toolsets.cli = [kanban,file,terminal,crew]\n", coord)
+        self.assertIn("model.default = claude-haiku-5-5\n", conf("verifier"))
+        self.assertIn("agent.max_turns = 20\n", conf("verifier"))
+        rj = json.load(open(os.path.join(out, "roles", "roles.json")))
+        budgets = {r["name"]: r["budget_tokens"] for r in rj["roles"]}
+        shipped = {r["name"]: r["budget_tokens"] for r in json.load(open(REPO / "roles" / "roles.json"))["roles"]}
+        self.assertEqual(budgets["coordinator"], 50000)
+        self.assertEqual(budgets["verifier"], shipped["verifier"])
+        text = crew_lineup.preview(name)
+        self.assertIn("core coordinator: model claude-sonnet-5-5 | provider anthropic", text)
+
+    def test_core_without_block_keeps_shipped_templates(self):
+        out = crew_lineup.build(self.lineup([role()]))
+        self.assertEqual(open(os.path.join(out, "templates", "profiles", "coordinator", "settings.conf")).read(),
+                         open(REPO / "templates" / "profiles" / "coordinator" / "settings.conf").read())
+
+    def test_core_refuses_a_key_the_shipped_template_lacks(self):
+        name = self.lineup([role()], core={"coordinator": {"base_url": "https://h.example", "max_turns": 9}})
+        with self.assertRaises(LineupError) as cm:
+            crew_lineup.load(name)
+        self.assertIn("base_url is not in the shipped coordinator template", str(cm.exception))
+        self.assertIn("max_turns is not in the shipped coordinator template", str(cm.exception))
+
+    def test_core_refuses_unknown_roles_keys_and_bad_fallbacks(self):
+        name = self.lineup([role(fallback_providers=[{"provider": "x"}])],
+                           core={"worker": {}, "coordinator": {"toolsets": ["web"], "max_turns": 0}})
+        with self.assertRaises(LineupError) as cm:
+            crew_lineup.load(name)
+        msg = str(cm.exception)
+        for part in ("unknown role 'worker'", "unknown key 'toolsets'", "max_turns must be a positive integer",
+                     "fallback_providers must be a list"):
+            self.assertIn(part, msg)
 
     def test_build_invalid_writes_nothing(self):
         name = self.lineup([{"name": "auditor"}])
@@ -478,13 +529,13 @@ class Fetch(LineupCase):
     def test_preview_shows_the_template_fallback_chain(self):
         with mock.patch.object(crew_lineup, "_live_model_ids", return_value=None):
             text = crew_lineup.preview(self.lineup([role()]))
-        self.assertIn("fallback: opencode-go:deepseek-v4.1-flash, opencode-go:subq-savant-1.4-free", text)
+        self.assertIn("fallback: (none)", text)
 
     def test_preview_reports_a_model_missing_from_the_live_list(self):
         with mock.patch.object(crew_lineup, "_live_model_ids",
-                               return_value={"deepseek-v4.1-flash", "subq-savant-1.4-free"}):
+                               return_value={"claude-sonnet-5-5", "claude-haiku-5-5"}):
             text = crew_lineup.preview(self.lineup([role(model="no-such-model-1")], name="unknownmodel"))
-        self.assertIn("WARNING not on opencode-go: no-such-model-1", text)
+        self.assertIn("WARNING not on anthropic: no-such-model-1", text)
 
     def test_preview_fails_open_when_the_live_list_is_offline(self):
         with mock.patch.object(crew_lineup, "_live_model_ids", return_value=None):
@@ -496,20 +547,20 @@ class Fetch(LineupCase):
 
         def fake(_provider=None):
             calls.append(_provider)
-            return {"deepseek-v4.1-flash", "subq-savant-1.4-free", "muse-ember-1.1-free"}
+            return {"claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"}
 
         roles = [role("auditor", model="no-such-model-1"), role("fixer", model="also-missing-2"),
                  role("writerx", model="missing-3")]
         with mock.patch.object(crew_lineup, "_live_model_ids", fake):
             text = crew_lineup.preview(self.lineup(roles, name="manyroles"))
         self.assertEqual(1, len(calls))
-        self.assertIn("WARNING not on opencode-go: no-such-model-1", text)
+        self.assertIn("WARNING not on anthropic: no-such-model-1", text)
 
     def test_preview_says_once_when_the_model_list_is_unavailable(self):
         roles = [role("auditor", model="no-such-model-1"), role("fixer", model="also-missing-2")]
         with mock.patch.object(crew_lineup, "_live_model_ids", return_value=None), \
                 mock.patch.object(crew_lineup, "_catalog_urls",
-                                  return_value={"opencode-go": "https://example.invalid/models"}):
+                                  return_value={"anthropic": "https://example.invalid/models"}):
             text = crew_lineup.preview(self.lineup(roles, name="offlinetwice"))
         self.assertEqual(1, text.count("model list unavailable"))
         self.assertNotIn("WARNING", text)

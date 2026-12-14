@@ -30,6 +30,14 @@ import crew_usage  # noqa: E402
 
 with open(REPO / "roles" / "roles.json", encoding="utf-8") as fh:
     SHIPPED = json.load(fh)
+# The shipped file carries no provider-specific data any more (no usage governor, pools or blocklist): the layering
+# mechanism is exercised against a fixture package whose roles.json has them, with a neutral provider.
+SHIPPED.update({
+    "usage_governor": {"adapter": "acme-meter", "provider": "acme", "credential": "acme_key",
+                       "endpoint": "https://meter.example/v1/usage", "rolling_warn": 70, "rolling_hold": 90},
+    "allowance_pool": {"acme": {"_default": "paid", "free": ["acme-free-1"]}},
+    "fallback_blocklist": {"worker": [{"provider": "acme", "model": "acme-broken-1", "why": "fixture"}]},
+})
 
 PROFILE_ROLES = [
     {"name": "coordinator", "kind": "coordinator", "purpose": "plans"},
@@ -54,6 +62,14 @@ class RolesLayeringTests(unittest.TestCase):
         self._old_home = os.environ.get("HERMES_HOME")
         os.environ["HERMES_HOME"] = self.home
         self.addCleanup(self._restore_home)
+        pkg = os.path.join(self.home, "pkg")
+        os.makedirs(os.path.join(pkg, "roles"))
+        os.makedirs(os.path.join(pkg, "scripts"))
+        with open(os.path.join(pkg, "roles", "roles.json"), "w", encoding="utf-8") as fh:
+            json.dump(SHIPPED, fh)
+        p = mock.patch.object(crew_card, "__file__", os.path.join(pkg, "scripts", "crew_card.py"))
+        p.start()
+        self.addCleanup(p.stop)
 
     def _restore_home(self):
         if self._old_home is None:

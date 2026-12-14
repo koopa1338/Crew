@@ -69,6 +69,7 @@ Lineup keys:
                   `default` is reserved
     description   optional, one line
     inherit       optional, what every role profile gets from an existing profile (see Inherit)
+    core          optional, tunes the coordinator and verifier (see Core roles)
     roles         required, 1 to 12 roles
 
 Role keys (any other key is an error naming the role and the key):
@@ -80,6 +81,9 @@ Role keys (any other key is an error naming the role and the key):
     proof         what proves it (default: the worker's)
     task_class    code | write | review (default code)
     model         the role's model (model.default); also provider, base_url
+    fallback_providers  [{"provider": ..., "model": ...}] the role falls back to. Omitted: the worker
+                  template's chain, restricted to the role's provider when the role names one (a role on
+                  `anthropic` never falls back to another provider's model). `[]` means no fallback
     toolsets      toolsets added to the default terminal, file, web, kanban, crew
     no_toolsets   toolsets removed from that default; kanban and crew can never be removed
     budget_tokens the per-card token budget (default from roles/roles.json)
@@ -89,6 +93,25 @@ Role keys (any other key is an error naming the role and the key):
     soul          the persona            soul_file    the same, read from a file
     brief         the role's brief       brief_file
     skill         how it works a card    skill_file
+
+## Core roles
+
+`core` tunes the two roles every crew keeps. Only the model side is open; their toolsets, persona, guards and
+skills stay the shipped ones because the card contract relies on them.
+
+```json
+"core": {
+  "coordinator": {"model": "claude-sonnet-5-5", "provider": "anthropic"},
+  "verifier":    {"model": "claude-haiku-5-5", "provider": "anthropic", "max_turns": 20}
+}
+```
+
+Keys per core role, all optional: `model`, `provider`, `base_url`, `fallback_providers` (same rules as a writer
+role), `max_turns`, `budget_tokens`. A key the shipped core template does not set (the coordinator's `base_url`
+and `max_turns`, the verifier's `base_url`) is refused: install never unsets a key, so it would outlive a lineup
+switch on the kept core profile; put it in the owner override instead. A core role the block does not name keeps
+the shipped template unchanged.
+Owner overrides in `<Hermes home>/crew/templates/<role>/settings.conf` still win over the lineup.
 
 ## Inherit: what a role profile gets from another profile
 

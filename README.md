@@ -224,8 +224,7 @@ By default:
   by default your `.env` and credential sections (`secrets`, `vault`, `providers`) and your `hooks:` section,
   no MCP servers and no skills but crew's. Then, in each role profile:
   - sets the keys from `templates/profiles/<role>/settings.conf` with `hermes config set`. The shipped
-    templates run the free primary `muse-ember-1.1-free` on `opencode-go` (the shared paid `go` allowance
-    covers the paid fallback): to use your own, put the keys you change in
+    templates run `claude-sonnet-5-5` on `anthropic` with no fallback: to use your own, put the keys you change in
     `<Hermes home>/crew/templates/<role>/settings.conf`, which an update never touches
     (see [templates/README.md](templates/README.md));
   - replaces `SOUL.md` with the role's persona (only while it is still the shipped one);

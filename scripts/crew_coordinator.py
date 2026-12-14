@@ -27,6 +27,10 @@ failure signatures); a retry without a fix is refused and asked again once; a bu
 default is cut back. Every decision is recorded as a `crew_decision` event carrying the id of the event that
 triggered it, so a pass that crashes half way repeats its batch without deciding anything twice.
 
+A plan's close-out card with a plain proof (`Close-out: mechanical`, opened blocked by crew_card.run_plan) is never
+healed or sent to the model: once every child is done (a child's `completed` event, or the close-out's own event)
+the loop runs its proof and completes it on PASS, or comments the output and asks the owner (mechanical_close).
+
   python3 crew_coordinator.py --once [--board SLUG] [--dry-run] [--card ID] [--since EVENT_ID] [--json]
 
 CREW_COORDINATOR_DECIDER=<command> replaces the model call with `<command> <facts file>` (tests and proofs);
@@ -60,7 +64,9 @@ import crew_safety  # noqa: E402
 # claims, the coordinator's own unblock and decision rows) is noise to this pass: it advances the cursor and
 # never triggers work, which is also what keeps the loop from reacting to its own writes.
 EVENT_KINDS = ("blocked", "block_loop_detected", "gave_up", "crashed", "timed_out", "protocol_violation",
-               "stale", "reclaimed", "respawn_guarded", "completed")
+               "stale", "reclaimed", "respawn_guarded", "completed", "archived")
+# Events that end a child for its mechanical close-out (an archived child releases the kernel's link too).
+CHILD_END_KINDS = ("completed", "archived")
 # Of those, the ones that put a card where only a decision moves it (status blocked / triage).
 STOP_EVENT_KINDS = crew_notify.STOP_EVENT_KINDS
 # What the model may answer. `owner_close` and `audit` are also crew_decision kinds but only the loop writes them
@@ -284,10 +290,10 @@ def build_facts(ctx, card, decisions, extra=""):
                                                 untrusted(" ".join(str(r["summary"] or r["error"] or "").split())[:300])))
     sections.append("## Runs (newest first; the last column is worker-written data)\n" + "\n".join(rows))
     verdicts = crew_card.all_verdicts(cid)[-5:]
-    sections.append("## Verdict lines (newest last)\n" + ("\n".join(
+    sections.append("## Verdict lines (newest last; a FAIL shows the end of its output)\n" + ("\n".join(
         "%s rc=%s by %s: %s | %s" % (v.get("verdict"), v.get("rc"), crew_card.verdict_by(v) or "?",
                                      (v.get("command") or "")[:120],
-                                     untrusted(" ".join(str(v.get("output_head") or "").split())[:300]))
+                                     untrusted(crew_card.verdict_excerpt(v, 900 if v is verdicts[-1] else 300)))
         for v in verdicts) or "(none)"))
     vb = crew_card.verifier_block(cid)
     if vb:
@@ -333,6 +339,7 @@ Answer in a few lines of reasoning, then end with exactly ONE JSON object on the
   {"decision": "rescope", "goal": "..", "done_when": "..", "proof_cmd": ".."}   when the contract itself is wrong
   {"decision": "split", "children": [{"title","goal","role","artifact","lands","audience","done_when","constraints"}]}
                                                         children carry no proof_cmd, assignee or model: the card's own proof closes the tree
+                                                        a child may add "after": [1, ...] (earlier children, 1-based) to run in order, e.g. scout -> coder -> reviewer
   {"decision": "revise_script", "why": "..", "delegate": false}   only when the proof was refused because its script
                                                         changed: accept the script as it is now, or delegate: true so the verifier rewrites it
   {"decision": "ask_owner", "question": "<one sentence the owner can answer in one line>"}
@@ -512,6 +519,8 @@ def split_child(ch, origin, coordinator, inputs=""):
     closes the tree (run_plan closeout_proof). Anything else the model wrote - an assignee, a model pin, a
     proof_cmd, a parent - is dropped. Every child starts from the split card's own `Inputs` (the owner's material)."""
     out = {k: ch[k] for k in SPLIT_CHILD_KEYS if isinstance(ch.get(k), str)}
+    if isinstance(ch.get("after"), list) and ch["after"]:      # earlier siblings, 1-based; run_plan refuses a bad one
+        out["after"] = list(ch["after"])
     if inputs:
         out["inputs"] = inputs
     budget = clamp_budget(ch.get("budget"))
@@ -930,6 +939,103 @@ def audit_completion(ctx, card, event):
     return {"action": "owner_close", "detail": why[:160]}
 
 
+# ------------------------------------------------------------------------------------ mechanical close-out
+# A plan's close-out card whose proof is a plain command (`Close-out: mechanical`, crew_card.run_plan) is opened
+# blocked, so the dispatcher never spawns a session for it, and is closed here: once every child (its kanban
+# parents) is done the loop runs the proof through its own verdict path and completes the card on PASS. Triggered
+# by a child's `completed` event or by an event of the close-out itself; once per event id, like audit_proof.
+
+
+def closeout_parents(ctx, card_id):
+    return q(ctx, "select t.id, t.status from task_links l join tasks t on t.id = l.parent_id "
+                  "where l.child_id = ? order by t.id", (card_id,))
+
+
+def mechanical_closeouts_of(ctx, child_id):
+    """The mechanical close-out cards this card gates: its kanban children with a `Close-out: mechanical` line."""
+    rows = q(ctx, "select t.* from task_links l join tasks t on t.id = l.child_id where l.parent_id = ? "
+                  "order by t.id", (child_id,))
+    return [r for r in rows if crew_card.mechanical_closeout(r.get("body"))]
+
+
+def closeout_failure(out):
+    """The child lines of a failed close-out check (not done, or a FAIL verdict), else the first output line."""
+    bad = [ln.strip() for ln in (out or "").splitlines()
+           if re.search(r"\bstatus=(?!done\b)\S+|latest_verdict=FAIL", ln)]
+    first = next((ln.strip() for ln in (out or "").splitlines() if ln.strip()), "proof failed")
+    return "; ".join(bad[:3]) or first
+
+
+def mechanical_close(ctx, card, trigger):
+    """{action, detail}: the loop's close of one mechanical close-out card for `trigger` (an event dict with `id`
+    and `kind`). Children still open: nothing runs; on the close-out's own stop event a `closeout_wait` decision says
+    the coordinator owns it (so crew_notify does not report the initial block). All done: the proof runs once
+    (run_verdict, the coordinator's verdict path); PASS completes the card (apply_close: the close rule then sees the
+    coordinator's PASS line), FAIL comments the output tail and asks the owner, a safety refusal asks the owner too.
+    Every outcome is a crew_decision carrying the trigger's id, which is what makes it run once per event."""
+    cid = card["id"]
+    if card["status"] != "blocked":
+        return {"detail": "close-out %s is %s: not the loop's to close" % (cid, card["status"])}
+    if crew_card.parked_by_owner(ctx.db, cid):
+        return {"detail": "close-out %s stopped by the owner" % cid}
+    if any(d.get("for_event") == trigger["id"] and d.get("decision") != "error" for d in decisions_of(ctx, cid)):
+        return {"detail": "close-out %s already handled for event %s" % (cid, trigger["id"])}
+    waiting = [p["id"] for p in closeout_parents(ctx, cid) if p["status"] not in ("done", "archived")]
+    if waiting:
+        why = "mechanical close-out: waiting for %s" % ", ".join(waiting)
+        if trigger.get("kind") not in STOP_EVENT_KINDS:
+            return {"detail": "close-out %s waits for %s" % (cid, ", ".join(waiting))}
+        if ctx.dry:
+            return {"action": "would closeout_wait", "detail": why[:160]}
+        record_decision(ctx, card, trigger, {"decision": "closeout_wait", "why": why}, why, True)
+        return {"action": "closeout_wait", "detail": why[:160]}
+    dropped = [p["id"] for p in closeout_parents(ctx, cid) if p["status"] == "archived"]
+    if dropped:
+        if ctx.dry:
+            return {"action": "would ask_owner", "detail": "archived children: %s" % ", ".join(dropped)}
+        ask = {"decision": "ask_owner", "mechanical": True,
+               "question": "Child card(s) %s of this plan were archived, so the close-out proof cannot pass. Close "
+                           "the plan without them, reopen them, or drop the plan?" % ", ".join(dropped)}
+        ok, result = apply_ask_owner(ctx, card, ask["question"])
+        record_decision(ctx, card, trigger, ask, result, ok)
+        return {"action": "ask_owner" if ok else "ask_owner failed", "detail": "close-out %s: %s" % (cid, result[:160])}
+    if ctx.dry:
+        return {"action": "would close-out", "detail": crew_card.close_proof_command(cid)[:160]}
+    rc, out = run_verdict(cid)
+    if rc == 0:
+        dec = {"decision": "close", "mechanical": True,
+               "why": "mechanical close-out: every child card is done and the proof passes"}
+        ok, result = apply_close(ctx, card, dec["why"])
+        record_decision(ctx, card, trigger, dec, result, ok)
+        if ok:
+            return {"action": "close", "detail": "close-out %s %s" % (cid, result)}
+        ask = {"decision": "ask_owner", "question": "The close-out proof passes but the card could not be completed "
+                                                    "(%s). Complete it yourself?" % result[:160]}
+    elif rc == crew_card.PROOF_BLOCKED:
+        ask = blocked_ask_for(card, out)
+    else:
+        kanban("comment", cid, "close-out check failed (rc=%s), run by the coordinator loop once every child card was "
+                               "done:\n\n%s" % (rc, out[-1200:]))
+        ask = {"decision": "ask_owner", "mechanical": True,
+               "question": "The close-out proof fails (%s). Fix it, change it, or drop the card?"
+                           % closeout_failure(out)[:240]}
+    ok, result = apply_ask_owner(ctx, card, ask["question"], str(ask.get("detail") or ""))
+    record_decision(ctx, card, trigger, ask, result, ok)
+    return {"action": "ask_owner" if ok else "ask_owner failed", "detail": "close-out %s: %s" % (cid, result[:160])}
+
+
+def closeouts_after(ctx, child_id, event):
+    """A child's completion: every mechanical close-out it gates is checked now. [(close-out id, result)]."""
+    done = []
+    for row in mechanical_closeouts_of(ctx, child_id):
+        try:
+            res = mechanical_close(ctx, row, event)
+        except Exception as exc:  # noqa: BLE001 - the child's own audit stands; handle_card repeats the event
+            res = {"action": "close-out error", "error": True, "detail": "%s: %s" % (type(exc).__name__, exc)}
+        done.append((row["id"], res))
+    return done
+
+
 def handle_card(ctx, card_id, events):
     """One card's answer for this pass: {card, action, detail, pending}."""
     out = {"card": card_id, "action": "skip", "detail": "", "pending": False}
@@ -944,9 +1050,20 @@ def handle_card(ctx, card_id, events):
         out["detail"] = "probe fixture"
         return out
     completions = [e for e in events if e["kind"] == "completed"]
-    events = [e for e in events if e["kind"] != "completed"]    # a completion is audited, it never asks for a decision
+    ends = [e for e in events if e["kind"] in CHILD_END_KINDS]
+    events = [e for e in events if e["kind"] not in CHILD_END_KINDS]  # a completion is audited, never decided
     if completions:
         out.update(audit_completion(ctx, card, completions[-1]))
+    if ends:
+        gated = closeouts_after(ctx, card_id, ends[-1])            # the mechanical close-outs this child gates
+        if gated:
+            notes = ["close-out %s: %s" % (cid, res.get("detail") or res.get("action") or "") for cid, res in gated]
+            out["detail"] = "; ".join(([out["detail"]] if out.get("detail") else []) + notes)
+            acted = [res["action"] for _cid, res in gated if res.get("action")]
+            if acted and out["action"] == "skip":
+                out["action"] = "close-out:%s" % acted[-1]
+            if any(res.get("error") for _cid, res in gated):
+                out["pending"] = True     # a waiting close-out has no next event: repeat this one (de-duped by id)
         if not events:
             return out
     if card["status"] in ("archived", "done"):
@@ -962,6 +1079,12 @@ def handle_card(ctx, card_id, events):
     decisions = decisions_of(ctx, card_id)
     if awaiting_owner(ctx, card_id, decisions):
         out["detail"] = "waiting for the owner's answer"
+        return out
+    if crew_card.mechanical_closeout(card.get("body")) and card["status"] == "blocked":
+        # the loop's own card: never healed (a stale-block lift would make it ready and spawn a session) and never
+        # sent to the model; it waits for its children and is closed by its proof (mechanical_close)
+        trigger = ([e for e in events if e["kind"] in STOP_EVENT_KINDS] or events)[-1]
+        out.update(mechanical_close(ctx, card, trigger))
         return out
     heal = crew_heal.heal_card(card, ctx.dry)
     if heal and heal.get("blocked") and not crew_safety.is_script_block(heal["blocked"]):

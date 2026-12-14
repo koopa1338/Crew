@@ -4,8 +4,8 @@
 A card's runs are separate sessions, and a new run may start on a different model (the router's pick
 can change between attempts). Without a hand-off the new worker re-explores everything the previous
 one already did - the work is in the card's record, not in the model. This builds the compact block
-that carries it: previous runs and how they ended, the last session id (so the worker can read the
-transcript itself), the card's comments, the workspace path and what is in it, and the artifacts the
+that carries it: previous runs and how they ended, the end of the last failing proof run (what to fix), the card's
+comments, the workspace path and what is in it, and the artifacts the
 card already produced. Nothing is invented: every line comes from kanban.db or the filesystem.
 
 Nothing to hand over (a card on its first run) prints nothing, and the caller injects nothing.
@@ -23,6 +23,7 @@ import crew_card  # noqa: E402 - the one writer of a crew event, and where Herme
 KANBAN_DB = os.environ.get("KANBAN_DB", os.path.join(crew_card.default_home(), "kanban.db"))
 MAX_COMMENTS = 4
 MAX_WORKSPACE_ENTRIES = 12
+MAX_FAIL_CHARS = 1500
 
 
 def _db():
@@ -74,10 +75,12 @@ def handoff_text(card_id):
             dur = " (%.0fs)" % max(0, r["ended_at"] - r["started_at"])
         lines.append("- run %s on %s: %s%s%s" % (r["id"], r["profile"] or "?", r["status"], dur,
                                                  (" - " + how[:240]) if how else ""))
-    last = done[-1]
-    if last.get("id"):
-        lines.append("  its session transcript is reachable by the card id %s (run %s on profile %s)"
-                     % (card_id, last["id"], last["profile"] or "?"))
+    vlines = crew_card.verdict_lines(card_id)
+    if vlines and vlines[-1].get("verdict") == "FAIL":
+        v = vlines[-1]
+        lines.append("last proof run FAILED (rc=%s, by %s): %s\n  output end: %s"
+                     % (v.get("rc"), crew_card.verdict_by(v) or "?", (v.get("command") or "")[:200],
+                        crew_card.verdict_excerpt(v, MAX_FAIL_CHARS)))
     ws, n = workspace_state(task.get("workspace_path"))
     if task.get("workspace_path"):
         if ws:

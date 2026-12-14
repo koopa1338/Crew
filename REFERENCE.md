@@ -218,8 +218,10 @@ on any skill under the plugin's `skills/` in every profile. The lessons file its
 
 ### Usage governor
 
-`scripts/crew_usage.py` reads a provider meter through a small adapter (the shipped one is OpenCode Go), caches the
+`scripts/crew_usage.py` reads a provider meter through a small adapter, caches the
 sanitized answer for about 60 seconds, and fails open on timeout, HTTP error, unreadable JSON or a missing key.
+The shipped roles.json configures no governor and no pools: the crew runs on Anthropic, which has no usage meter
+endpoint, so the governor is inactive unless an owner configures `usage_governor` and an adapter.
 Rolling and weekly levels use separate settings (`crew.usage_rolling_warn/hold`, `crew.usage_weekly_warn/hold`;
 defaults 70 and 90); monthly is informational. A `rate-limited` meter is HOLD. On the dispatch tick, WARN holds
 ready cards with priority <= 0 and HOLD holds every ready card; running cards are never touched. Holds use the
@@ -230,8 +232,7 @@ explicit User-Agent are settings (`crew.usage_*`, or a `usage_governor` mapping 
 itself remains in Hermes' pool. Set `crew.usage_governor: off` to disable it and release governor-held cards.
 
 The governor is pool-aware. `allowance_pool` in roles.json maps a provider's models to shared-allowance
-pools (for `opencode-go`, every paid model is the `go` pool and `muse-ember-1.1-free` / `subq-savant-1.4-free`
-are the `free` pool). A card is parked only when its effective model (the card's own model pin, else its
+pools (`{"<provider>": {"_default": "<paid pool>", "free": [models]}}`; the shipped file maps none). A card is parked only when its effective model (the card's own model pin, else its
 assignee profile's default model) sits in a paid pool at WARN or HOLD; a card on the `free` pool is never
 parked, and a card whose pool is unknown is parked only at HOLD. The same pools drive the quota reroute: a
 paid usage wall never re-pins to another paid sibling of the spent pool, it re-pins to a free-pool model
@@ -256,7 +257,30 @@ fallback chain `install.py` writes (and `--check` compares) and flags it in the 
 blocklist changes nothing. `model_ceiling` (role or task class -> a `model_class` name from roles.json)
 refuses a pin above the ceiling in `contract_gaps`/`finish_card` unless `--allow-expensive "<reason>"` is
 passed, recorded as an `expensive_pin` card event; the shipped ceiling is empty. Rollback: edit/empty the data
-(or set the `crew.failure_policy.*` overrides), or revert the feature commit.
+(or set the `crew.failure_policy.*` overrides), or revert the feature commit. The usage governor meters one
+provider (`usage_governor.provider`): a ready card whose effective provider (its pin, else its assignee
+profile's) is another one is never parked by it.
+
+### Plans: ordered children and the mechanical close-out
+
+`crew_plan` and a coordinator `split` open a parent contract card, the children and a close-out card. Children run
+in parallel by default. A child's optional `after: [1, ...]` names earlier siblings (1-based) it waits for: the
+kernel links them as its parents, so it becomes ready only once they are done, and its body gets a `Builds on:`
+line telling the writer to read their completion summaries first. A forward, self or out-of-range reference is
+refused. This is how a feature runs scout -> coder -> reviewer.
+
+A close-out whose proof is a plain command carries `Close-out: mechanical` and is opened blocked (a sticky initial
+block: the dispatcher never spawns a session for it). The coordinator loop closes it itself: on a child's
+`completed` event, or an event of the close-out, once every child is done it runs the proof through its own verdict
+path; PASS completes the card (`close`, `mechanical: true`), FAIL comments the output tail and asks the owner once.
+Every outcome is a `crew_decision` for the triggering event id. A `.crew/` script proof (`Verify: independent`)
+keeps the verifier session.
+
+### Retry hand-off and verdict output
+
+A verdict line keeps `output_head` (4000 chars) and, for longer output, `output_tail` (the last 2000): test
+runners print the failure summary last. The retry hand-off (`crew_handoff.py`) carries the end of the last
+failing proof run when the newest verdict is a FAIL, and the coordinator's decision facts show the end of a FAIL.
 
 ## Boards
 

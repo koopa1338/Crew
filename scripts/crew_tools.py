@@ -116,7 +116,7 @@ def crew_lesson(args):
 
 @_guarded
 def crew_plan(args):
-    """Split work into a parent card, independent children and a close-out; a gap in the spec is refused."""
+    """Split work into a parent card, children (parallel, or `after` earlier ones) and a close-out; a gap is refused."""
     spec = args.get("spec")
     if not isinstance(spec, dict):
         raise ValueError("spec must be the plan object")
@@ -179,10 +179,19 @@ SCHEMAS = {
                                 "text": {"type": "string", "description": "one or two lines"}}, ["role", "text"])},
     "crew_plan": {
         "name": "crew_plan",
-        "description": "Open a parent card, independent children and a close-out from a plan; a plan with a gap, "
+        "description": "Open a parent card, children and a close-out from a plan; a plan with a gap, "
                        "no children or two writers on one artifact is refused, and opening is refused outside a "
                        "/crew turn.",
-        "parameters": _obj({"spec": {"type": "object", "description": "the plan: title, goal, children[]"},
+        "parameters": _obj({"spec": {"type": "object", "description": "the plan: title, goal, children[]. Children "
+                                                                      "run in parallel; a child's optional `after` "
+                                                                      "lists earlier children by 1-based number (e.g. "
+                                                                      "[1]) to run once they are done (scout -> coder "
+                                                                      "-> reviewer)",
+                                     "properties": {
+                                         "children": {"type": "array", "items": {"type": "object", "properties": {
+                                             "after": {"type": "array", "items": {"type": "integer"},
+                                                       "description": "earlier children (1-based) this one waits "
+                                                                      "for; a later or its own number is refused"}}}}}},
                                 "dry_run": {"type": "boolean", "description": "check the plan, open nothing"}},
                            ["spec"])},
     "crew_diagnose": {

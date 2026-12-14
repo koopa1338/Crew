@@ -70,28 +70,6 @@
   "max_window_failures": 8,
   "failure_window_calls": 25,
   "prompt_budget_tokens": 40000,
-  "usage_governor": {
-    "adapter": "opencode-go",
-    "provider": "opencode-go",
-    "credential": "oc_go",
-    "endpoint": "https://opencode.ai/inference/go/v1/usage",
-    "cache_seconds": 60,
-    "timeout_seconds": 5,
-    "rolling_warn": 70,
-    "rolling_hold": 90,
-    "weekly_warn": 70,
-    "weekly_hold": 90,
-    "warn_priority": 0
-  },
-  "model_catalog_url": {
-    "opencode-go": "https://opencode.ai/inference/go/v1/models"
-  },
-  "allowance_pool": {
-    "opencode-go": {
-      "_default": "go",
-      "free": ["muse-ember-1.1-free", "subq-savant-1.4-free"]
-    }
-  },
   "failure_policy": {
     "blocker_words": ["quota", "rate", "429", "403", "forbidden", "billing", "subscription", "auth(?!or\\b)", "access denied", "permission denied", "invalid api key"],
     "dead_model_words": ["quota", "rate", "429", "403"],
@@ -99,7 +77,7 @@
     "escalation_repeats": 2,
     "wall_words": {
       "thrash": ["repeated tool failure"],
-      "quota": ["quota", "rate limit", "rate_limit", "rate_limited", "429", "billing", "subscription", "credits", "free-models-per-day"],
+      "quota": ["quota", "rate limit", "rate_limit", "rate_limited", "429", "billing", "subscription", "credits", "overloaded", "529"],
       "auth": ["auth", "403", "forbidden", "invalid api key", "permission denied", "access denied"],
       "timeout": ["timed out", "timeout", "timed_out"],
       "spawn_failed": ["spawn", "no such file", "not found", "eacces"],
@@ -108,11 +86,7 @@
     },
     "actions": {"timeout": "block_transient", "tool_error": "block_owner", "spawn_failed": "block_transient"}
   },
-  "fallback_blocklist": {
-    "worker": [{"provider": "opencode-go", "model": "subq-savant-1.4-free", "why": "answers HTTP 400 (must be string) to tool-result messages, wasting the fallback turn"}],
-    "verifier": [{"provider": "opencode-go", "model": "subq-savant-1.4-free", "why": "answers HTTP 400 (must be string) to tool-result messages, wasting the fallback turn"}],
-    "coordinator": [{"provider": "opencode-go", "model": "subq-savant-1.4-free", "why": "answers HTTP 400 (must be string) to tool-result messages, wasting the fallback turn"}]
-  },
+  "fallback_blocklist": {},
   "model_ceiling": {},
   "budget_note": "Every worker call carries the role prompt and tool list; install.py --check measures that first call per role from the newest kanban sessions and fails above prompt_budget_tokens. A card that hits its budget stops on 'Needs you: budget exhausted'; the writer does the work, it does not re-derive the design."
 }

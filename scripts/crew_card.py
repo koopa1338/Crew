@@ -53,6 +53,7 @@ MAX_WINDOW_FAILURES = 8        # used when roles.json carries no max_window_fail
 FAILURE_WINDOW_CALLS = 25      # used when roles.json carries no failure_window_calls
 DEFAULT_RUNTIME = "60m"
 OUTPUT_KEEP = 4000
+OUTPUT_TAIL_KEEP = 2000
 # Proof commands that name this script run in bash on every OS (Git Bash on Windows), where a backslash is an escape:
 # the path is written with forward slashes, which Windows accepts everywhere.
 SELF = os.path.abspath(__file__).replace(os.sep, "/") if os.name == "nt" else os.path.abspath(__file__)
@@ -1260,12 +1261,33 @@ def parse_contract(body):
         "verify": (field(body, "Verify") or "").strip().lower(),
         "units": "|".join(units),
         "route": route, "model": model, "provider": provider,
+        "builds_on": ", ".join(builds_on_ids(body)),
     }
+
+
+# A plan child that runs `after` earlier siblings names them on this line (run_plan): the writer reads their
+# completion summaries and comments before it starts. The ids come first, the instruction after BUILDS_ON_SEP.
+BUILDS_ON_SEP = " - "
+
+
+def builds_on_ids(body):
+    """The card ids on the card's `Builds on:` line, [] when it has none."""
+    value = (field(body, "Builds on") or "").split(BUILDS_ON_SEP)[0]
+    return [x.strip() for x in value.split(",") if x.strip()]
+
+
+def render_builds_on(ids):
+    """The `Builds on:` line for a card that continues the work of the cards `ids` (a list or a comma string)."""
+    ids = [x.strip() for x in (ids.split(",") if isinstance(ids, str) else ids or ()) if str(x).strip()]
+    if not ids:
+        return []
+    return ["Builds on: %s%sread these cards' completion summaries and comments first (kanban_show): this card "
+            "continues their work" % (", ".join(ids), BUILDS_ON_SEP)]
 
 
 CONTRACT_KEY_RX = re.compile(
     r"^\s*(Role|Coordinator|Verifier|Verify|Budget|Origin|Route|GOAL|Artifact|Lands at|For|Constraints|Inputs|Units|"
-    r"Done when|proof command|Proof mode|Proof approved|Proof script)\s*:", re.I)
+    r"Builds on|Done when|proof command|Proof mode|Proof approved|Proof script)\s*:", re.I)
 
 
 def unparsed_lines(body):
@@ -1314,6 +1336,7 @@ def render_body(c):
         if str(c.get(key) or "").strip():
             lines.append("%s: %s" % (label, str(c[key]).strip()))
     lines += render_inputs(c.get("inputs"))
+    lines += render_builds_on(c.get("builds_on"))
     units = [u.strip() for u in str(c.get("units") or "").split("|") if u.strip()]
     if units:
         lines += ["", "Units (one entry each in $HERMES_HOME/crew/progress/<card>.json):"]
@@ -2075,16 +2098,67 @@ def open_card(c, dry_run=False, allow_no_proof=False, parents=(), initial_status
     return res
 
 
+def plan_order(children):
+    """Each child's `after` (1-based indices of EARLIER siblings it waits for) as a list of sorted index lists, one
+    per child. A forward reference, a self reference, an index outside the plan or a non-integer is refused with a
+    ValueError naming the child: only an earlier sibling can be waited for, so the order can never cycle."""
+    order = []
+    for i, ch in enumerate(children, 1):
+        name = "child %d (%s)" % (i, str(ch.get("title") or ch.get("goal") or "untitled")[:60])
+        after = ch.get("after")
+        if after in (None, [], ()):
+            order.append([])
+            continue
+        if not isinstance(after, (list, tuple)):
+            raise ValueError("%s: `after` must be a list of earlier child numbers (1-based), got %r" % (name, after))
+        seen = []
+        for j in after:
+            if isinstance(j, bool) or not isinstance(j, int):
+                raise ValueError("%s: `after` takes child numbers (1-based integers), got %r" % (name, j))
+            if j < 1 or j > len(children):
+                raise ValueError("%s: `after` names child %d, the plan has children 1-%d" % (name, j, len(children)))
+            if j == i:
+                raise ValueError("%s: `after` names the child itself" % name)
+            if j > i:
+                raise ValueError("%s: `after` names child %d, a later child; only earlier children can be waited for"
+                                 % (name, j))
+            if j not in seen:
+                seen.append(j)
+        order.append(sorted(seen))
+    return order
+
+
+CLOSEOUT_MECHANICAL = "mechanical"
+
+
+def mechanical_closeout(body):
+    """A plan close-out card the coordinator loop closes itself (its `Close-out: mechanical` line): its proof is a
+    plain command, so no session is spawned for it; run_plan opens it blocked and crew_coordinator runs the verdict
+    once every child is done. A `Verify: independent` close-out (a `.crew/` script proof) is never mechanical."""
+    return ((field(body, "Role") or "").strip().lower() == "coordinator"
+            and (field(body, "Close-out") or "").strip().lower().startswith(CLOSEOUT_MECHANICAL))
+
+
 def run_plan(spec, dry_run=False, closeout_proof=None):
-    """Parent contract card, independent children, coordinator close-out.
+    """Parent contract card, children (parallel, or after earlier siblings), coordinator close-out.
 
     `closeout_proof` (crew code only, never read from the spec) is the owner-confirmed proof of a split card.
     Given, the children carry no proof command of their own (`Verify: closeout`) and the close-out card runs
-    the children check and then this proof, so the tree is closed by a command the owner confirmed."""
+    the children check and then this proof, so the tree is closed by a command the owner confirmed.
+
+    A child's optional `after` lists earlier siblings (1-based) it waits for: the kernel links them as its parents,
+    so it becomes ready only when they are done, and its body names them on a `Builds on:` line.
+
+    The close-out of a plain proof is mechanical: opened blocked (the kernel's initial block is sticky, so neither the
+    dispatcher nor recompute_ready ever starts a session for it) and closed by the coordinator loop's own verdict run.
+    A `.crew/` script proof keeps the session that hands it to the verifier."""
     children = [dict(ch) for ch in (spec.get("children") or [])]
     if not children:
         raise ValueError("plan has no children")
+    order = plan_order(children)
     for ch in children:
+        ch.pop("after", None)
+        ch.pop("builds_on", None)       # only run_plan writes it, from `after`
         if closeout_proof:
             ch["verify"], ch["proof_cmd"] = CLOSEOUT_MODE, ""
         elif str(ch.get("verify") or "").strip().lower() == CLOSEOUT_MODE:
@@ -2101,13 +2175,16 @@ def run_plan(spec, dry_run=False, closeout_proof=None):
     coord = role_profile("coordinator")
     goal = spec.get("goal") or spec.get("title") or "crew plan"
     pbody = ("Role: coordinator\nCoordinator: %s\n\nGOAL: %s\n\nDone when: %s\n\n"
-             "Parent contract card. Children run in parallel, one writer each, each verified by %s.\n"
+             "Parent contract card. Children run in parallel%s, one writer each, each verified by %s.\n"
              % (current_profile(), goal, spec.get("done_when") or "every child card is done with a PASS verdict",
-                profile_prefix() + "verifier"))
+                " unless one runs after an earlier one" if any(order) else "", profile_prefix() + "verifier"))
     parent = create_card(spec.get("title") or goal, pbody, coord, initial_status="blocked", dry_run=dry_run)
     made = []
-    for ch in children:
-        made.append(open_card(ch, dry_run=dry_run, parents=[parent.get("id") or "PARENT"],
+    for ch, after in zip(children, order):
+        deps = [made[j - 1].get("id") or "CHILD%d" % j for j in after]
+        if deps:
+            ch["builds_on"] = ", ".join(deps)
+        made.append(open_card(ch, dry_run=dry_run, parents=[parent.get("id") or "PARENT"] + deps,
                               allow_no_proof=bool(closeout_proof)))
     close_parents = [m.get("id") or "CHILD" for m in made]
     check = "%s %s closeout --cards %s" % (PYTHON, SELF, ",".join(close_parents))
@@ -2118,17 +2195,20 @@ def run_plan(spec, dry_run=False, closeout_proof=None):
     finish = ("Do not run the proof yourself: its script is written by the verifier, not by you. kanban_request_review("
               "summary=\"every child card is done\", reviewer=\"%s\"). Never kanban_complete this card yourself."
               % role_profile("verifier") if independent else
-              "Call crew_verdict(card=$HERMES_KANBAN_TASK) (it runs the proof command and records the "
+              "The coordinator loop runs this proof and closes this card itself once every child card is done; no "
+              "session is started for it. A session that reaches it anyway (the owner unblocked it): call "
+              "crew_verdict(card=$HERMES_KANBAN_TASK) (it runs the proof command and records the "
               "verdict). Verdict PASS: kanban_complete with its output. Otherwise kanban_block with kind 'transient' "
               "and the output.")
-    cbody = ("Role: coordinator\nCoordinator: %s\n\nGOAL: close out %s\n\n%s"
+    cbody = ("Role: coordinator\nCoordinator: %s\n%s\nGOAL: close out %s\n\n%s"
              "Done when: every child card is done and %s.\n\n"
              "proof command: %s\n\n%s\n"
-             % (current_profile(), parent.get("id") or "PARENT", "Verify: independent\n\n" if independent else "",
+             % (current_profile(), "" if independent else "Close-out: %s\n" % CLOSEOUT_MECHANICAL,
+                parent.get("id") or "PARENT", "Verify: independent\n\n" if independent else "",
                 "the split card's own proof exits 0" if closeout_proof else "its latest verdict line is PASS",
                 cproof, finish))
     closeout = create_card("close-out: " + (spec.get("title") or goal), cbody, coord,
-                           parents=close_parents, dry_run=dry_run)
+                           parents=close_parents, initial_status=None if independent else "blocked", dry_run=dry_run)
     if closeout.get("id") and not dry_run:
         # code-authored (crew's closeout check, plus for a split the split card's owner-confirmed proof), so it is
         # its own snapshot; no origin or session in it, so the card still inherits its chat
@@ -2201,6 +2281,15 @@ def verdict_by(v):
     return str(v.get("by") or v.get("profile") or "")
 
 
+def verdict_excerpt(v, limit=600):
+    """The part of a verdict line's output that explains it, whitespace folded: a FAIL shows its end (where test
+    runners print the failure summary), a PASS its start."""
+    if v.get("verdict") == "FAIL":
+        text = str(v.get("output_tail") or v.get("output_head") or "")
+        return " ".join(text.split())[-limit:]
+    return " ".join(str(v.get("output_head") or "").split())[:limit]
+
+
 def kanban_run_id():
     """The dispatcher's run id for this process (the kernel pins HERMES_KANBAN_RUN_ID), or None."""
     raw = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
@@ -2220,6 +2309,9 @@ def record_verdict(card_id, command, rc, output, duration, by=None, for_event=No
         "output_head": (output or "")[:OUTPUT_KEEP],
         "duration_s": round(float(duration), 3),
     }
+    if len(output or "") > OUTPUT_KEEP:
+        # test runners print the failure summary last: keep the end too, for the retry hand-off and the coordinator
+        line["output_tail"] = output[-OUTPUT_TAIL_KEEP:]
     if for_event is not None:  # the coordinator's audit of one `completed` event: one line per event id
         line["for_event"] = int(for_event)
     with open(verdict_path(card_id), "a", encoding="utf-8") as fh:
