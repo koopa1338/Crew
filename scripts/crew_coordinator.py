@@ -352,6 +352,17 @@ well as against Done when."""
 # ------------------------------------------------------------------------------------ the model call
 
 
+REASONING_LEVELS = ("low", "medium", "high")
+
+
+def coordinator_reasoning():
+    """The --reasoning level of the decision turn: CREW_COORDINATOR_REASONING, else roles.json
+    `coordinator_reasoning`, else low; anything but low|medium|high is low."""
+    raw = os.environ.get("CREW_COORDINATOR_REASONING") or crew_card.roles_defaults().get("coordinator_reasoning")
+    level = str(raw or "").strip().lower()
+    return level if level in REASONING_LEVELS else "low"
+
+
 def default_decider(ctx, facts_path):
     """(stdout, rc): the coordinator profile's one bounded turn, or CREW_COORDINATOR_DECIDER's stand-in."""
     stub = os.environ.get("CREW_COORDINATOR_DECIDER") or ""
@@ -362,7 +373,7 @@ def default_decider(ctx, facts_path):
     else:
         cmd = [crew_card.hermes_bin(), "-p", crew_card.role_profile("coordinator"), "chat",
                "--query-file", facts_path, "-Q", "--max-turns", "6", "--run-budget", "300",
-               "--reasoning", "medium", "-t", "file"]
+               "--reasoning", coordinator_reasoning(), "-t", "file"]
     # Scrubbed like a proof: `hermes -p crew-coordinator` loads its provider keys from its own profile .env
     # (hermes_cli/main.py load_hermes_dotenv under the profile's HERMES_HOME), not from what it inherits.
     env = crew_safety.proof_env({"CREW_COORDINATOR_TURN": "1"})

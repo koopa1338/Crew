@@ -297,5 +297,41 @@ class SessionStatusTests(unittest.TestCase):
         self.assertEqual("done", cg.session_status(None, "crashed"))
 
 
+class WaitingCloseoutTileTests(unittest.TestCase):
+    """board_data shows a plan's mechanical close-out the coordinator waits with as queued (todo), not blocked."""
+
+    def test_tile_is_todo_with_the_kernel_status_and_waiting_on(self):
+        import importlib.util
+        import tempfile
+        sys.path.insert(0, os.path.dirname(HERE))
+        from tests import kernel_board as kbd
+        spec = importlib.util.spec_from_file_location("cgs_waiting", os.path.join(SCRIPTS, "crew_graph_serve.py"))
+        serve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(serve)
+        saved = {k: os.environ.get(k) for k in ("KANBAN_DB", "HERMES_KANBAN_DB")}
+        with tempfile.TemporaryDirectory() as tmp:
+            kb, conn, path = kbd.open_board(tmp)
+            try:
+                os.environ["KANBAN_DB"] = path
+                kid = kbd.add_card(conn, title="child")
+                body = "Role: coordinator\nClose-out: mechanical\nGOAL: g\nproof command: true\n"
+                co = kbd.add_card(conn, status="blocked", body=body, title="close-out", assignee="crew-coordinator",
+                                  parents=(kid,))
+                plain = kbd.add_card(conn, status="blocked", title="plain")
+                conn.execute("update tasks set status = 'blocked' where id = ?", (co,))   # a parented card starts todo
+                conn.execute("insert into task_events (task_id, kind, payload, created_at) values (?, ?, ?, 0)",
+                             (co, "crew_decision", '{"decision": "closeout_wait"}'))
+                conn.commit()
+                tiles = {t["id"]: t for lane in serve.board_data()["lanes"] for t in lane["tiles"]}
+                self.assertEqual("todo", tiles[co]["status"])
+                self.assertEqual("blocked", tiles[co]["kernel_status"])
+                self.assertEqual([kid], tiles[co]["waiting_on"])
+                self.assertEqual("blocked", tiles[plain]["status"])
+            finally:
+                conn.close()
+                for k, v in saved.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
 if __name__ == "__main__":
     unittest.main()

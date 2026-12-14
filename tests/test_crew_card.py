@@ -418,6 +418,97 @@ class LiftAndRetryTests(CardTestCase):
         self.assertIn("Needs you: /crew-unstuck %s" % cid, text)
 
 
+class CloseoutStandInTests(CardTestCase):
+    """cmd_closeout follows a rework / failed-audit card to the cards that carry its work on."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = os.path.join(self.home, "kanban.db")
+        conn = sqlite3.connect(self.db)
+        conn.executescript(
+            "create table tasks (id text primary key, title text, status text, assignee text, body text);"
+            "create table task_events (id integer primary key autoincrement, task_id text, run_id text,"
+            " kind text, payload text, created_at integer);")
+        conn.commit()
+        conn.close()
+        self.verdicts = {}
+        for p in (mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": self.db}),
+                  mock.patch.object(crew_card, "all_verdicts",
+                                    lambda cid: [{"verdict": v} for v in self.verdicts.get(cid, [])])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def card(self, cid, status="done", verdict="PASS", body="Role: worker\nVerify: proof\nproof command: true\n"):
+        conn = sqlite3.connect(self.db)
+        conn.execute("insert into tasks values (?, 't', ?, 'crew-worker', ?)", (cid, status, body))
+        conn.commit()
+        conn.close()
+        if verdict:
+            self.verdicts[cid] = [verdict]
+
+    def decision(self, cid, **payload):
+        conn = sqlite3.connect(self.db)
+        conn.execute("insert into task_events (task_id, kind, payload) values (?, 'crew_decision', ?)",
+                     (cid, json.dumps(payload)))
+        conn.commit()
+        conn.close()
+
+    def closeout(self, cid):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = crew_card.cmd_closeout(mock.Mock(cards=cid))
+        return rc, buf.getvalue()
+
+    def test_stand_ins_per_decision(self):
+        self.decision("a", decision="rework", applied=True, rework_card="r", review_card="v")
+        self.assertEqual(["r", "v"], crew_card.closeout_stand_ins("a"))
+        self.decision("b", decision="audit", outcome="fail", followup="f")
+        self.assertEqual(["f"], crew_card.closeout_stand_ins("b"))
+        self.decision("c", decision="audit", outcome="blocked", followup="f")
+        self.assertEqual(["f"], crew_card.closeout_stand_ins("c"))
+        self.decision("d", decision="audit", outcome="pass", followup="f")
+        self.assertEqual([], crew_card.closeout_stand_ins("d"))
+        self.decision("e", decision="rework", applied=False, rework_card="r", review_card="v")
+        self.assertEqual([], crew_card.closeout_stand_ins("e"))
+
+    def test_rework_and_new_review_done_and_passing_close_out(self):
+        self.card("rev", verdict="FAIL")
+        self.decision("rev", decision="rework", applied=True, rework_card="rw", review_card="rv2")
+        self.card("rw")
+        self.card("rv2")
+        rc, out = self.closeout("rev")
+        self.assertEqual(0, rc, out)
+        self.assertIn("carried on by rw,rv2", out)
+
+    def test_the_new_review_card_not_done_fails_the_close_out(self):
+        self.card("rev", verdict="FAIL")
+        self.decision("rev", decision="rework", applied=True, rework_card="rw", review_card="rv2")
+        self.card("rw")
+        self.card("rv2", status="running", verdict=None)
+        rc, out = self.closeout("rev")
+        self.assertEqual(1, rc, out)
+        self.assertIn("rv2 status=running", out)
+
+    def test_a_failed_audit_passes_through_its_done_followup(self):
+        self.card("aud", verdict="PASS")
+        self.decision("aud", decision="audit", outcome="fail", followup="fix")
+        self.card("fix")
+        rc, out = self.closeout("aud")
+        self.assertEqual(0, rc, out)
+        self.assertIn("carried on by fix", out)
+
+    def test_a_passing_audit_follows_the_plain_rule(self):
+        self.card("aud", verdict="FAIL")
+        self.decision("aud", decision="audit", outcome="pass")
+        rc, out = self.closeout("aud")
+        self.assertEqual(1, rc, out)
+        self.assertNotIn("carried on by", out)
+        self.verdicts["aud"] = ["PASS"]
+        self.assertEqual(0, self.closeout("aud")[0])
+
+
 class SplitPlanTests(CardTestCase):
     """run_plan(closeout_proof=...): a split's children carry no proof of their own and the close-out runs the split
     card's owner-confirmed one. The cards are recorded, not created (create_card / finish_card are replaced)."""

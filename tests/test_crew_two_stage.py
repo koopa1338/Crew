@@ -176,5 +176,55 @@ class RepinTests(unittest.TestCase):
         self.assertEqual(("writer-model", "gemini"), self.pin("t_p"))
 
 
+class CoordinatorReasoningTests(unittest.TestCase):
+    """The decision turn's --reasoning: env, then roles.json, then low; junk is low."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CREW_COORDINATOR_REASONING", None)
+        os.environ.pop("CREW_COORDINATOR_DECIDER", None)
+        import crew_coordinator
+        self.cc = crew_coordinator
+
+    def level(self, roles=None):
+        with mock.patch.object(crew_coordinator_card(), "roles_defaults", return_value=roles or {}):
+            return self.cc.coordinator_reasoning()
+
+    def test_default_is_low(self):
+        self.assertEqual("low", self.level())
+
+    def test_roles_key_is_used(self):
+        self.assertEqual("high", self.level({"coordinator_reasoning": "high"}))
+
+    def test_env_beats_roles(self):
+        os.environ["CREW_COORDINATOR_REASONING"] = "medium"
+        self.assertEqual("medium", self.level({"coordinator_reasoning": "high"}))
+
+    def test_invalid_falls_back_to_low(self):
+        self.assertEqual("low", self.level({"coordinator_reasoning": "extreme"}))
+        os.environ["CREW_COORDINATOR_REASONING"] = "turbo"
+        self.assertEqual("low", self.level({"coordinator_reasoning": "high"}))
+
+    def test_the_decider_command_carries_the_level(self):
+        os.environ["CREW_COORDINATOR_REASONING"] = "high"
+        seen = []
+
+        def run(cmd, **_kw):
+            seen.append(list(cmd))
+            return mock.Mock(stdout="", stderr="", returncode=0)
+
+        with mock.patch.object(self.cc.subprocess, "run", run):
+            self.cc.default_decider(mock.Mock(), "/tmp/facts.md")
+        cmd = seen[0]
+        self.assertEqual("high", cmd[cmd.index("--reasoning") + 1])
+
+
+def crew_coordinator_card():
+    import crew_coordinator
+    return crew_coordinator.crew_card
+
+
 if __name__ == "__main__":
     unittest.main()

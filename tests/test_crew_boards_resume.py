@@ -336,5 +336,72 @@ class PinnedReadTests(ResumeCase):
         self.assertEqual([], self.calls)
 
 
+CLOSEOUT = "Role: coordinator\nClose-out: mechanical\nGOAL: close the plan\nproof command: true\n"
+BODY_PLAIN_CONTRACT = "Role: worker\nGOAL: g\nproof command: true\n"
+
+
+class WaitingCloseoutTests(ResumeCase):
+    """closeout_waiting: a plan's mechanical close-out the coordinator loop waits with is queued, not the owner's."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.alpha_db
+        conn = sqlite3_connect(self.db)
+        conn.execute("create table if not exists task_links (parent_id text, child_id text)")
+        conn.commit()
+        conn.close()
+        self.card(self.db, "t_kid1", "running")
+        self.card(self.db, "t_kid2", "done")
+        self.closeout("t_co")
+
+    def closeout(self, cid, status="blocked", body=CLOSEOUT, decision="closeout_wait"):
+        self.card(self.db, cid, status, body)
+        conn = sqlite3_connect(self.db)
+        for kid in ("t_kid1", "t_kid2"):
+            conn.execute("insert into task_links values (?, ?)", (kid, cid))
+        conn.commit()
+        conn.close()
+        self.event(self.db, cid, "blocked", {"reason": "waiting for children"})
+        if decision:
+            self.event(self.db, cid, "crew_decision", {"decision": decision})
+
+    def waiting(self, cid):
+        return crew_card.closeout_waiting(self.db, cid)
+
+    def test_open_parents_are_listed_and_done_ones_are_not(self):
+        self.assertEqual(["t_kid1"], self.waiting("t_co"))
+
+    def test_every_parent_ended_gives_an_empty_list(self):
+        conn = sqlite3_connect(self.db)
+        conn.execute("update tasks set status = 'done' where id = 't_kid1'")
+        conn.commit()
+        conn.close()
+        self.assertEqual([], self.waiting("t_co"))
+
+    def test_an_ask_owner_decision_is_not_waiting(self):
+        self.event(self.db, "t_co", "crew_decision", {"decision": "ask_owner", "question": "Which?"})
+        self.assertIsNone(self.waiting("t_co"))
+
+    def test_a_card_that_is_not_a_mechanical_closeout_is_not_waiting(self):
+        self.closeout("t_plain", body=BODY_PLAIN_CONTRACT)
+        self.assertIsNone(self.waiting("t_plain"))
+        self.closeout("t_ready", status="ready")
+        self.assertIsNone(self.waiting("t_ready"))
+        self.assertIsNone(self.waiting("t_missing"))
+
+    def test_a_card_the_owner_parked_is_not_waiting(self):
+        self.event(self.db, "t_co", "blocked", {"reason": OWNER_STOP % "t_co"})
+        self.assertIsNone(self.waiting("t_co"))
+
+    def test_resume_lists_it_as_waiting_and_all_leaves_it(self):
+        entries = {e["id"]: e for e in crew_card.resume_entries()}
+        self.assertEqual("waiting", entries["t_co"]["kind"])
+        self.assertIn("t_kid1", entries["t_co"]["why"])
+        text = crew_card.resume_text("all")
+        self.assertEqual("blocked", self.status(self.db, "t_co"))
+        self.assertIn("waiting on its children", text)
+        self.assertEqual([], [c for c in self.calls if "unblock" in c and "t_co" in c])
+
+
 if __name__ == "__main__":
     unittest.main()
